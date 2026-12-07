@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import makeWASocket, {
   Browsers,
@@ -6,12 +7,12 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   jidNormalizedUser,
-  useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import { createDatabase, formatBRL, getCurrentMonth } from './database.js';
 import { formatMonthLabel, startScheduler } from './scheduler.js';
+import { useTursoAuthState } from './turso-auth.js';
 import { validatePixReceipt } from './validator.js';
 
 const baileysLogger = pino({ level: 'silent' });
@@ -37,8 +38,9 @@ export function loadConfig(env = process.env) {
     dueMinute: Number.parseInt(env.DUE_MINUTE ?? '0', 10),
     timezone: (env.CRON_TIMEZONE ?? 'America/Sao_Paulo').trim(),
     adminExempt: String(env.ADMIN_EXEMPT ?? 'false').toLowerCase() === 'true',
-    dbPath: (env.DB_PATH ?? './data/rateio.sqlite').trim(),
-    authDir: (env.AUTH_DIR ?? './auth_info').trim(),
+    tursoUrl: (env.TURSO_URL ?? '').trim(),
+    tursoAuthToken: (env.TURSO_AUTH_TOKEN ?? '').trim(),
+    port: Number.parseInt(env.PORT ?? '3000', 10) || 3000,
   };
 }
 
@@ -217,16 +219,18 @@ export function resolveSenderIdentity(msg, botUser = null) {
 /**
  * Verifica se o remetente corresponde ao ADMIN_JID configurado no .env.
  */
-export function isAdminSender(sender, adminJid, db = null) {
+export async function isAdminSender(sender, adminJid, db = null) {
   if (!adminJid) return false;
   const normalizedAdmin = normalizeJid(adminJid);
   if (sender.jid === normalizedAdmin || sender.lid === normalizedAdmin || sender.mentionJid === normalizedAdmin) {
     return true;
   }
 
-  // Também verifica vínculo salvo no SQLite (caso o grupo envie @lid e o .env tenha @s.whatsapp.net)
+  // Também verifica vínculo salvo no Turso (caso o grupo envie @lid e o .env tenha @s.whatsapp.net)
   if (db) {
-    const member = db.findMemberByIdentifier(sender.jid) ?? db.findMemberByIdentifier(sender.lid);
+    const member =
+      (await db.findMemberByIdentifier(sender.jid)) ??
+      (await db.findMemberByIdentifier(sender.lid));
     if (member && (member.jid === normalizedAdmin || member.lid === normalizedAdmin)) {
       return true;
     }
@@ -300,7 +304,22 @@ export function mapGroupParticipants(participants, excludeJids = []) {
 }
 
 /**
- * Processa comandos (!status, !mes, !pagar, !resumo) recebidos no grupo configurado.
+ * Monta a mensagem de ajuda listando todos os comandos disponíveis no bot.
+ */
+export function buildHelpMessage() {
+  return [
+    '🤖 *Comandos disponíveis — YouTube Família Bot*',
+    '',
+    '• *!ajuda* — Mostra esta lista de comandos.',
+    '• *!status* — Verifica se seu pagamento do mês atual está pago ou pendente (exibe valor e chave Pix).',
+    '• *!mes <mês> [ano]* — Consulta o status de um mês específico (ex: `!mes agosto`, `!mes 08`, `!mes março 2025`).',
+    '• *!pagar* — Valida seu comprovante Pix automaticamente (envie na legenda da foto ou respondendo à imagem do comprovante).',
+    '• *!resumo* _(somente admin)_ — Mostra o resumo geral de quem pagou e quem está pendente no mês atual.',
+  ].join('\n');
+}
+
+/**
+ * Processa comandos (!ajuda, !status, !mes, !pagar, !resumo) recebidos no grupo configurado.
  */
 export async function handleGroupMessage({
   msg,
@@ -330,7 +349,7 @@ export async function handleGroupMessage({
   }
 
   const { command, args, content } = extractTextAndCommand(msg.message);
-  if (!command || !['!status', '!mes', '!pagar', '!resumo'].includes(command)) {
+  if (!command || !['!ajuda', '!status', '!mes', '!pagar', '!resumo'].includes(command)) {
     return { handled: false, reason: 'NOT_COMMAND' };
   }
 
@@ -343,8 +362,10 @@ export async function handleGroupMessage({
   const monthLabel = formatMonthLabel(month);
 
   // Garante que o membro exista no banco e atualiza pushName se disponível
-  const existing = db.findMemberByIdentifier(sender.jid) ?? db.findMemberByIdentifier(sender.lid);
-  const member = db.upsertMember({
+  const existing =
+    (await db.findMemberByIdentifier(sender.jid)) ??
+    (await db.findMemberByIdentifier(sender.lid));
+  const member = await db.upsertMember({
     jid: existing?.jid ?? sender.jid,
     lid: sender.lid ?? existing?.lid ?? null,
     mentionJid: existing?.mention_jid ?? sender.mentionJid,
@@ -352,8 +373,13 @@ export async function handleGroupMessage({
     active: 1,
   });
 
+  if (command === '!ajuda') {
+    await sendMessage(remoteJid, { text: buildHelpMessage() }, { quoted: msg });
+    return { handled: true, command, status: 'OK' };
+  }
+
   if (command === '!status') {
-    const status = db.getMemberStatus(member.jid, month);
+    const status = await db.getMemberStatus(member.jid, month);
 
     if (status.paid) {
       const reply = [
@@ -394,7 +420,7 @@ export async function handleGroupMessage({
       return { handled: true, command, status: 'INVALID_MONTH' };
     }
 
-    const payment = db.getPaymentByMemberAndMonthYear(member.jid, parsed.monthYear);
+    const payment = await db.getPaymentByMemberAndMonthYear(member.jid, parsed.monthYear);
     if (payment) {
       const paidDate = payment.payment_date || payment.created_at;
       const formattedValue = Number(payment.amount).toFixed(2).replace('.', ',');
@@ -415,7 +441,7 @@ export async function handleGroupMessage({
   }
 
   if (command === '!pagar') {
-    const currentStatus = db.getMemberStatus(member.jid, month);
+    const currentStatus = await db.getMemberStatus(member.jid, month);
     if (currentStatus.paid) {
       await sendMessage(
         remoteJid,
@@ -483,7 +509,7 @@ export async function handleGroupMessage({
     }
 
     try {
-      db.recordPayment({
+      await db.recordPayment({
         memberJid: member.jid,
         monthYear: month,
         amount: validation.receipt.valor,
@@ -525,7 +551,7 @@ export async function handleGroupMessage({
   }
 
   if (command === '!resumo') {
-    if (!isAdminSender(sender, config.adminJid, db)) {
+    if (!(await isAdminSender(sender, config.adminJid, db))) {
       await sendMessage(
         remoteJid,
         { text: '🔒 Apenas o administrador do grupo pode usar o comando *!resumo*.' },
@@ -542,7 +568,7 @@ export async function handleGroupMessage({
       }
     }
 
-    const summary = db.getMonthlySummary(month, { excludeJids: getExcludeJids() });
+    const summary = await db.getMonthlySummary(month, { excludeJids: getExcludeJids() });
     if (summary.length === 0) {
       await sendMessage(
         remoteJid,
@@ -584,22 +610,48 @@ export async function handleGroupMessage({
 }
 
 /**
+ * Inicia um servidor HTTP nativo para health check (Render/Koyeb) e ping 24/7 (UptimeRobot).
+ */
+export function startHealthServer(port = process.env.PORT || 3000, logger = console) {
+  const parsedPort = Number(port);
+  const resolvedPort = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : 3000;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('OK');
+  });
+
+  server.listen(resolvedPort, () => {
+    const addr = server.address();
+    const actualPort = typeof addr === 'object' && addr ? addr.port : resolvedPort;
+    logger.info(`[HTTP] Servidor de health check escutando na porta ${actualPort}.`);
+  });
+
+  return server;
+}
+
+/**
  * Inicializa e mantém a conexão do bot com o WhatsApp via Baileys.
  */
 async function startBot() {
   const config = loadConfig();
+  const healthServer = startHealthServer(config.port);
 
   const missingVars = [];
   if (!config.pixKey) missingVars.push('PIX_KEY');
   if (!config.expectedAmount || config.expectedAmount <= 0) missingVars.push('EXPECTED_AMOUNT');
   if (!config.recipientName) missingVars.push('RECIPIENT_NAME');
   if (!config.geminiApiKey) missingVars.push('GEMINI_API_KEY');
+  if (!config.tursoUrl) missingVars.push('TURSO_URL');
   if (missingVars.length > 0) {
     console.warn(`[Config] Variáveis recomendadas ausentes/inválidas no .env: ${missingVars.join(', ')}`);
   }
 
-  const db = createDatabase(config.dbPath);
-  const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
+  const db = await createDatabase({
+    url: config.tursoUrl,
+    authToken: config.tursoAuthToken,
+  });
+  const { state, saveCreds } = await useTursoAuthState(db.client);
   const sentMessageIds = new Set();
 
   let activeSocket = null;
@@ -651,7 +703,13 @@ async function startBot() {
       return res;
     }
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => {
+      try {
+        await saveCreds();
+      } catch (err) {
+        console.error('[Auth] Erro ao salvar credenciais no Turso:', err);
+      }
+    });
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
@@ -714,7 +772,7 @@ async function startBot() {
             connect().catch((err) => console.error('[WhatsApp] Erro ao reconectar:', err));
           }, 3000);
         } else {
-          console.error('[WhatsApp] Sessão desconectada (loggedOut). Apague a pasta AUTH_DIR e autentique novamente.');
+          console.error('[WhatsApp] Sessão desconectada (loggedOut). Limpe a tabela baileys_auth no Turso e autentique novamente.');
         }
       }
     });
@@ -769,6 +827,7 @@ async function startBot() {
     console.log('\n[Bot] Encerrando...');
     if (reconnectTimer) clearTimeout(reconnectTimer);
     if (schedulerTask) schedulerTask.stop();
+    if (healthServer) healthServer.close();
     db.close();
     process.exit(0);
   };

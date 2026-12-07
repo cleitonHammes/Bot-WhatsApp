@@ -1,0 +1,300 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import test from 'node:test';
+import { createDatabase } from '../database.js';
+import { handleGroupMessage, loadConfig, startHealthServer } from '../index.js';
+import { sendDueDayReminders } from '../scheduler.js';
+import { useTursoAuthState } from '../turso-auth.js';
+
+function httpGet(port, path) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ hostname: '127.0.0.1', port, path }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () => {
+        resolve({ statusCode: res.statusCode, body });
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+test('database (@libsql/client): membros, pagamentos, unicidade e resumo mensal', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    const alice = await db.upsertMember({
+      jid: '5511999990001@s.whatsapp.net',
+      lid: '111111@lid',
+      mentionJid: '5511999990001@s.whatsapp.net',
+      name: 'Alice',
+    });
+    assert.equal(alice.jid, '5511999990001@s.whatsapp.net');
+    assert.equal(alice.name, 'Alice');
+
+    await db.syncMembers([
+      { jid: '5511999990001@s.whatsapp.net', lid: '111111@lid', name: 'Alice' },
+      { jid: '5511999990002@s.whatsapp.net', lid: '222222@lid', name: 'Bob' },
+    ]);
+
+    const payment = await db.recordPayment({
+      memberJid: '5511999990001@s.whatsapp.net',
+      monthYear: '2026-12',
+      amount: 10.5,
+      paymentDate: '2026-12-07',
+      recipient: 'Joao da Silva',
+      transactionId: 'E123456789',
+    });
+    assert.equal(payment.transaction_id, 'E123456789');
+    assert.equal(await db.hasTransactionId('e123456789'), true);
+
+    await assert.rejects(
+      () =>
+        db.recordPayment({
+          memberJid: '5511999990002@s.whatsapp.net',
+          monthYear: '2026-12',
+          amount: 10.5,
+          recipient: 'Joao da Silva',
+          transactionId: 'E123456789',
+        }),
+      (err) => err.code === 'DUPLICATE_TRANSACTION',
+    );
+
+    await assert.rejects(
+      () =>
+        db.recordPayment({
+          memberJid: '5511999990001@s.whatsapp.net',
+          monthYear: '2026-12',
+          amount: 10.5,
+          recipient: 'Joao da Silva',
+          transactionId: 'E999999999',
+        }),
+      (err) => err.code === 'ALREADY_PAID',
+    );
+
+    const summary = await db.getMonthlySummary('2026-12');
+    assert.equal(summary.length, 2);
+    assert.equal(summary.find((m) => m.name === 'Alice')?.paid, true);
+    assert.equal(summary.find((m) => m.name === 'Bob')?.paid, false);
+
+    const pending = await db.getPendingMembers('2026-12');
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].name, 'Bob');
+  } finally {
+    db.close();
+  }
+});
+
+test('useTursoAuthState: salva/restaura creds e chaves com BufferJSON', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    const auth1 = await useTursoAuthState(db.client);
+    const originalPubKey = Buffer.from(auth1.state.creds.noiseKey.public);
+    await auth1.saveCreds();
+
+    const sampleBytes = Buffer.from([1, 2, 3, 4, 250, 255]);
+    await auth1.state.keys.set({
+      'pre-key': {
+        '1': { public: sampleBytes, private: Buffer.from([9, 8, 7]) },
+      },
+      'app-state-sync-key': {
+        'sync-1': {
+          keyData: Buffer.from('abcdef123456'),
+        },
+      },
+    });
+
+    // Recarrega do banco como em um reinício na nuvem
+    const auth2 = await useTursoAuthState(db.client);
+    assert.deepEqual(Buffer.from(auth2.state.creds.noiseKey.public), originalPubKey);
+
+    const preKeys = await auth2.state.keys.get('pre-key', ['1', 'missing']);
+    assert.ok(Buffer.isBuffer(preKeys['1'].public));
+    assert.deepEqual(preKeys['1'].public, sampleBytes);
+    assert.equal(preKeys.missing, undefined);
+
+    const syncKeys = await auth2.state.keys.get('app-state-sync-key', ['sync-1']);
+    assert.ok(syncKeys['sync-1']);
+    assert.deepEqual(Buffer.from(syncKeys['sync-1'].keyData), Buffer.from('abcdef123456'));
+
+    // Remoção de chave via null
+    await auth2.state.keys.set({ 'pre-key': { '1': null } });
+    const afterDelete = await auth2.state.keys.get('pre-key', ['1']);
+    assert.equal(afterDelete['1'], undefined);
+
+    // keys.clear mantém creds intacto
+    await auth2.state.keys.clear();
+    const afterClear = await auth2.state.keys.get('app-state-sync-key', ['sync-1']);
+    assert.equal(afterClear['sync-1'], undefined);
+    const auth3 = await useTursoAuthState(db.client);
+    assert.deepEqual(Buffer.from(auth3.state.creds.noiseKey.public), originalPubKey);
+  } finally {
+    db.close();
+  }
+});
+
+test('startHealthServer: responde 200 OK em qualquer rota', async () => {
+  const server = startHealthServer(0, { info: () => {} });
+  await new Promise((resolve) => server.once('listening', resolve));
+  const { port } = server.address();
+
+  try {
+    const root = await httpGet(port, '/');
+    assert.equal(root.statusCode, 200);
+    assert.equal(root.body, 'OK');
+
+    const health = await httpGet(port, '/health');
+    assert.equal(health.statusCode, 200);
+    assert.equal(health.body, 'OK');
+
+    const custom = await httpGet(port, '/qualquer/rota');
+    assert.equal(custom.statusCode, 200);
+    assert.equal(custom.body, 'OK');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    const groupJid = '120363012345678901@g.us';
+    const adminJid = '5511999990000@s.whatsapp.net';
+    const memberJid = '5511999990001@s.whatsapp.net';
+    const config = loadConfig({
+      PIX_KEY: 'pix@teste.com',
+      EXPECTED_AMOUNT: '10.50',
+      RECIPIENT_NAME: 'Joao da Silva',
+      GROUP_JID: groupJid,
+      ADMIN_JID: adminJid,
+      TURSO_URL: ':memory:',
+      PORT: '4000',
+    });
+    assert.equal(config.port, 4000);
+    assert.equal(config.tursoUrl, ':memory:');
+
+    const sent = [];
+    const sendMessage = async (jid, payload, options) => {
+      sent.push({ jid, payload, options });
+      return { key: { id: `sent-${sent.length}` } };
+    };
+    const now = new Date('2026-12-07T15:00:00Z');
+
+    // !ajuda
+    const helpRes = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'm1' },
+        pushName: 'Maria',
+        message: { conversation: '!ajuda' },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.alloc(0),
+      now,
+    });
+    assert.equal(helpRes.status, 'OK');
+    assert.match(sent.at(-1).payload.text, /!ajuda/);
+    assert.match(sent.at(-1).payload.text, /!status/);
+    assert.match(sent.at(-1).payload.text, /!mes/);
+    assert.match(sent.at(-1).payload.text, /!pagar/);
+    assert.match(sent.at(-1).payload.text, /!resumo/);
+
+    // !status pendente
+    const statusPending = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'm2' },
+        pushName: 'Maria',
+        message: { conversation: '!status' },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.alloc(0),
+      now,
+    });
+    assert.equal(statusPending.status, 'PENDING');
+
+    // !pagar válido
+    const payRes = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'm3' },
+        pushName: 'Maria',
+        message: { imageMessage: { caption: '!pagar', mimetype: 'image/jpeg' } },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.from('fake-img'),
+      validateReceipt: async () => ({
+        valid: true,
+        code: 'OK',
+        reason: null,
+        receipt: {
+          valor: 10.5,
+          data: '2026-12-07',
+          destinatario: 'Joao da Silva',
+          id_transacao: 'E777888999',
+        },
+      }),
+      now,
+    });
+    assert.equal(payRes.status, 'RECORDED');
+
+    // !resumo bloqueado para não-admin
+    const resumoForbidden = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'm4' },
+        pushName: 'Maria',
+        message: { conversation: '!resumo' },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.alloc(0),
+      now,
+    });
+    assert.equal(resumoForbidden.status, 'FORBIDDEN');
+
+    // !resumo liberado para admin
+    const resumoOk = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: adminJid, id: 'm5' },
+        pushName: 'Admin',
+        message: { conversation: '!resumo' },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.alloc(0),
+      now,
+    });
+    assert.equal(resumoOk.status, 'OK');
+
+    // Cobrança automática menciona apenas quem não pagou (Admin, já que Maria pagou)
+    const reminderMessages = [];
+    const reminderRes = await sendDueDayReminders({
+      sock: {
+        sendMessage: async (jid, payload) => reminderMessages.push({ jid, payload }),
+      },
+      db,
+      groupJid,
+      pixKey: config.pixKey,
+      recipientName: config.recipientName,
+      expectedAmount: config.expectedAmount,
+      month: '2026-12',
+    });
+    assert.equal(reminderRes.sent, true);
+    assert.deepEqual(reminderRes.mentions, [adminJid]);
+    assert.equal(reminderMessages.length, 1);
+  } finally {
+    db.close();
+  }
+});

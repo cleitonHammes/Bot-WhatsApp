@@ -265,7 +265,7 @@ export async function validatePixReceipt({
     };
   }
 
-  if (db.hasTransactionId(receipt.id_transacao)) {
+  if (await db.hasTransactionId(receipt.id_transacao)) {
     return {
       valid: false,
       code: 'DUPLICATE_TRANSACTION',

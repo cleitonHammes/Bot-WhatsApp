@@ -69,7 +69,7 @@ export async function sendDueDayReminders({
     await syncGroupMembers();
   }
 
-  const pending = db.getPendingMembers(month, { excludeJids });
+  const pending = await db.getPendingMembers(month, { excludeJids });
   if (pending.length === 0) {
     return { sent: false, reason: 'NO_PENDING_MEMBERS', pendingCount: 0, mentions: [] };
   }
