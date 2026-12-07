@@ -1,0 +1,790 @@
+import 'dotenv/config';
+import { pathToFileURL } from 'node:url';
+import makeWASocket, {
+  Browsers,
+  DisconnectReason,
+  downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  jidNormalizedUser,
+  useMultiFileAuthState,
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
+import qrcode from 'qrcode-terminal';
+import { createDatabase, formatBRL, getCurrentMonth } from './database.js';
+import { formatMonthLabel, startScheduler } from './scheduler.js';
+import { validatePixReceipt } from './validator.js';
+
+const baileysLogger = pino({ level: 'silent' });
+
+/**
+ * Carrega e normaliza as configurações a partir das variáveis de ambiente.
+ */
+export function loadConfig(env = process.env) {
+  const expectedAmount = Number.parseFloat(String(env.EXPECTED_AMOUNT ?? '').replace(',', '.'));
+  const adminJidRaw = (env.ADMIN_JID ?? '').trim();
+
+  return {
+    pixKey: (env.PIX_KEY ?? '').trim(),
+    expectedAmount: Number.isFinite(expectedAmount) ? expectedAmount : 0,
+    recipientName: (env.RECIPIENT_NAME ?? '').trim(),
+    groupJid: (env.GROUP_JID ?? '').trim(),
+    adminJid: adminJidRaw ? normalizeJid(adminJidRaw) : '',
+    geminiApiKey: (env.GEMINI_API_KEY ?? '').trim(),
+    geminiModel: (env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim(),
+    pairingPhone: (env.PAIRING_PHONE ?? '').replace(/\D/g, ''),
+    dueDay: Number.parseInt(env.DUE_DAY ?? '10', 10),
+    dueHour: Number.parseInt(env.DUE_HOUR ?? '9', 10),
+    dueMinute: Number.parseInt(env.DUE_MINUTE ?? '0', 10),
+    timezone: (env.CRON_TIMEZONE ?? 'America/Sao_Paulo').trim(),
+    adminExempt: String(env.ADMIN_EXEMPT ?? 'false').toLowerCase() === 'true',
+    dbPath: (env.DB_PATH ?? './data/rateio.sqlite').trim(),
+    authDir: (env.AUTH_DIR ?? './auth_info').trim(),
+  };
+}
+
+/**
+ * Normaliza JIDs do WhatsApp removendo sufixos de dispositivo (ex: :12@s.whatsapp.net).
+ */
+export function normalizeJid(jid) {
+  if (!jid) return '';
+  try {
+    return jidNormalizedUser(jid);
+  } catch {
+    return String(jid).trim();
+  }
+}
+
+/**
+ * Remove envelopes de mensagens temporárias ou visualização única.
+ */
+export function unwrapMessage(message) {
+  let current = message;
+  while (current) {
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+    } else if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+    } else if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+    } else if (current.viewOnceMessageV2Extension?.message) {
+      current = current.viewOnceMessageV2Extension.message;
+    } else if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+    } else {
+      break;
+    }
+  }
+  return current ?? null;
+}
+
+const MONTH_DISPLAY_NAMES = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+];
+
+const MONTH_ALIASES = new Map([
+  ['janeiro', 1], ['jan', 1], ['1', 1], ['01', 1],
+  ['fevereiro', 2], ['fev', 2], ['2', 2], ['02', 2],
+  ['marco', 3], ['mar', 3], ['3', 3], ['03', 3],
+  ['abril', 4], ['abr', 4], ['4', 4], ['04', 4],
+  ['maio', 5], ['mai', 5], ['5', 5], ['05', 5],
+  ['junho', 6], ['jun', 6], ['6', 6], ['06', 6],
+  ['julho', 7], ['jul', 7], ['7', 7], ['07', 7],
+  ['agosto', 8], ['ago', 8], ['8', 8], ['08', 8],
+  ['setembro', 9], ['set', 9], ['9', 9], ['09', 9],
+  ['outubro', 10], ['out', 10], ['10', 10],
+  ['novembro', 11], ['nov', 11], ['11', 11],
+  ['dezembro', 12], ['dez', 12], ['12', 12],
+]);
+
+/**
+ * Normaliza e interpreta os argumentos de `!mes <mês> [ano]` (ex: "agosto", "ago", "08", "8", "março 2025").
+ * Retorna null se o mês ou ano informado for inválido.
+ */
+export function parseMonthYearArgument(argsText, timezone = 'America/Sao_Paulo', now = new Date()) {
+  const trimmed = String(argsText ?? '').trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const tokens = trimmed.split(/[\s/]+/).filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 2) {
+    return null;
+  }
+
+  const normalizedMonth = tokens[0]
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  const monthNumber = MONTH_ALIASES.get(normalizedMonth);
+  if (!monthNumber) {
+    return null;
+  }
+
+  let year;
+  if (tokens.length === 2) {
+    if (!/^\d{4}$/.test(tokens[1])) {
+      return null;
+    }
+    year = Number.parseInt(tokens[1], 10);
+  } else {
+    year = Number.parseInt(getCurrentMonth(timezone, now).slice(0, 4), 10);
+  }
+
+  const monthPadded = String(monthNumber).padStart(2, '0');
+  return {
+    monthNumber,
+    year,
+    monthYear: `${year}-${monthPadded}`,
+    label: `${MONTH_DISPLAY_NAMES[monthNumber - 1]}/${year}`,
+  };
+}
+
+/**
+ * Extrai o texto/legenda, o comando normalizado (sem acentos) e os argumentos.
+ */
+export function extractTextAndCommand(rawMessage) {
+  const content = unwrapMessage(rawMessage);
+  if (!content) {
+    return { text: '', command: null, args: '', content: null };
+  }
+
+  const text = (
+    content.conversation ??
+    content.extendedTextMessage?.text ??
+    content.imageMessage?.caption ??
+    content.videoMessage?.caption ??
+    ''
+  ).trim();
+
+  const match = text.match(/^(![\p{L}0-9_-]+)/u);
+  if (!match) {
+    return { text, command: null, args: '', content };
+  }
+
+  const rawCommand = match[1];
+  const command = rawCommand
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  return {
+    text,
+    command,
+    args: text.slice(rawCommand.length).trim(),
+    content,
+  };
+}
+
+/**
+ * Extrai a identidade canônica (jid preferencialmente @s.whatsapp.net, lid e mentionJid) do remetente.
+ */
+export function resolveSenderIdentity(msg, botUser = null) {
+  const candidates = [];
+
+  if (msg.key?.fromMe && botUser) {
+    if (botUser.id) candidates.push(normalizeJid(botUser.id));
+    if (botUser.lid) candidates.push(normalizeJid(botUser.lid));
+  } else {
+    if (msg.key?.participant) candidates.push(normalizeJid(msg.key.participant));
+    if (msg.key?.participantAlt) candidates.push(normalizeJid(msg.key.participantAlt));
+  }
+
+  const phoneJid = candidates.find((c) => c.endsWith('@s.whatsapp.net')) ?? null;
+  const lid = candidates.find((c) => c.endsWith('@lid')) ?? null;
+  const mentionJid = candidates[0] ?? phoneJid ?? lid ?? null;
+  const jid = phoneJid ?? lid ?? mentionJid;
+
+  return {
+    jid,
+    lid,
+    mentionJid,
+    name: msg.pushName ? String(msg.pushName).trim() : null,
+  };
+}
+
+/**
+ * Verifica se o remetente corresponde ao ADMIN_JID configurado no .env.
+ */
+export function isAdminSender(sender, adminJid, db = null) {
+  if (!adminJid) return false;
+  const normalizedAdmin = normalizeJid(adminJid);
+  if (sender.jid === normalizedAdmin || sender.lid === normalizedAdmin || sender.mentionJid === normalizedAdmin) {
+    return true;
+  }
+
+  // Também verifica vínculo salvo no SQLite (caso o grupo envie @lid e o .env tenha @s.whatsapp.net)
+  if (db) {
+    const member = db.findMemberByIdentifier(sender.jid) ?? db.findMemberByIdentifier(sender.lid);
+    if (member && (member.jid === normalizedAdmin || member.lid === normalizedAdmin)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Obtém o objeto de mensagem com imagem (legenda direta ou resposta a uma imagem).
+ */
+export function resolveReceiptImageMessage(msg, unwrappedContent) {
+  if (unwrappedContent?.imageMessage) {
+    return {
+      downloadTarget: { key: msg.key, message: { imageMessage: unwrappedContent.imageMessage } },
+      mimeType: unwrappedContent.imageMessage.mimetype || 'image/jpeg',
+    };
+  }
+
+  const quotedContext = unwrappedContent?.extendedTextMessage?.contextInfo;
+  const quotedContent = unwrapMessage(quotedContext?.quotedMessage);
+  if (quotedContent?.imageMessage) {
+    return {
+      downloadTarget: {
+        key: {
+          remoteJid: msg.key.remoteJid,
+          id: quotedContext.stanzaId,
+          participant: quotedContext.participant,
+        },
+        message: { imageMessage: quotedContent.imageMessage },
+      },
+      mimeType: quotedContent.imageMessage.mimetype || 'image/jpeg',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Converte a lista de participantes do groupMetadata em registros para o SQLite.
+ */
+export function mapGroupParticipants(participants, excludeJids = []) {
+  const excluded = new Set(excludeJids.map(normalizeJid).filter(Boolean));
+  const result = [];
+
+  for (const participant of participants ?? []) {
+    const idNorm = normalizeJid(participant.id);
+    const phoneNorm = participant.phoneNumber ? normalizeJid(participant.phoneNumber) : null;
+    const lidNorm = participant.lid
+      ? normalizeJid(participant.lid)
+      : idNorm.endsWith('@lid')
+        ? idNorm
+        : null;
+
+    const canonicalJid = phoneNorm || (idNorm.endsWith('@s.whatsapp.net') ? idNorm : idNorm);
+    if (!canonicalJid) continue;
+
+    if (excluded.has(canonicalJid) || excluded.has(idNorm) || (lidNorm && excluded.has(lidNorm))) {
+      continue;
+    }
+
+    result.push({
+      jid: canonicalJid,
+      lid: lidNorm,
+      mentionJid: idNorm || canonicalJid,
+      name: participant.name || participant.notify || null,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Processa comandos (!status, !mes, !pagar, !resumo) recebidos no grupo configurado.
+ */
+export async function handleGroupMessage({
+  msg,
+  sock,
+  db,
+  config,
+  sendMessage,
+  downloadImage,
+  validateReceipt = validatePixReceipt,
+  syncGroupMembers = null,
+  getExcludeJids = () => [],
+  now = new Date(),
+  logger = console,
+}) {
+  const remoteJid = msg.key?.remoteJid;
+  if (!remoteJid || !remoteJid.endsWith('@g.us')) {
+    return { handled: false, reason: 'NOT_GROUP' };
+  }
+
+  if (!config.groupJid) {
+    logger.info(`[Setup] Mensagem recebida no grupo: ${remoteJid} (defina GROUP_JID no .env)`);
+    return { handled: false, reason: 'GROUP_NOT_CONFIGURED' };
+  }
+
+  if (remoteJid !== config.groupJid) {
+    return { handled: false, reason: 'DIFFERENT_GROUP' };
+  }
+
+  const { command, args, content } = extractTextAndCommand(msg.message);
+  if (!command || !['!status', '!mes', '!pagar', '!resumo'].includes(command)) {
+    return { handled: false, reason: 'NOT_COMMAND' };
+  }
+
+  const sender = resolveSenderIdentity(msg, sock.user);
+  if (!sender.jid) {
+    return { handled: false, reason: 'UNKNOWN_SENDER' };
+  }
+
+  const month = getCurrentMonth(config.timezone, now);
+  const monthLabel = formatMonthLabel(month);
+
+  // Garante que o membro exista no banco e atualiza pushName se disponível
+  const existing = db.findMemberByIdentifier(sender.jid) ?? db.findMemberByIdentifier(sender.lid);
+  const member = db.upsertMember({
+    jid: existing?.jid ?? sender.jid,
+    lid: sender.lid ?? existing?.lid ?? null,
+    mentionJid: existing?.mention_jid ?? sender.mentionJid,
+    name: sender.name ?? existing?.name ?? null,
+    active: 1,
+  });
+
+  if (command === '!status') {
+    const status = db.getMemberStatus(member.jid, month);
+
+    if (status.paid) {
+      const reply = [
+        `✅ *Status de ${monthLabel}: PAGO*`,
+        `💰 Valor confirmado: ${formatBRL(status.payment.amount)}`,
+        status.payment.payment_date ? `📅 Data: ${status.payment.payment_date}` : null,
+        `🧾 ID: \`${status.payment.transaction_id}\``,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      await sendMessage(remoteJid, { text: reply }, { quoted: msg });
+      return { handled: true, command, status: 'PAID' };
+    }
+
+    const reply = [
+      `⏳ *Status de ${monthLabel}: PENDENTE*`,
+      '',
+      `💰 *Valor da cota:* ${formatBRL(config.expectedAmount)}`,
+      `🔑 *Chave Pix:* ${config.pixKey}`,
+      `👤 *Favorecido:* ${config.recipientName}`,
+      '',
+      'Após transferir, envie a foto do comprovante aqui com a legenda *!pagar*.',
+    ].join('\n');
+
+    await sendMessage(remoteJid, { text: reply }, { quoted: msg });
+    return { handled: true, command, status: 'PENDING' };
+  }
+
+  if (command === '!mes') {
+    const parsed = parseMonthYearArgument(args, config.timezone, now);
+    if (!parsed) {
+      await sendMessage(
+        remoteJid,
+        { text: 'Mês inválido. Use: !mes agosto ou !mes 08' },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'INVALID_MONTH' };
+    }
+
+    const payment = db.getPaymentByMemberAndMonthYear(member.jid, parsed.monthYear);
+    if (payment) {
+      const paidDate = payment.payment_date || payment.created_at;
+      const formattedValue = Number(payment.amount).toFixed(2).replace('.', ',');
+      await sendMessage(
+        remoteJid,
+        { text: `✅ ${parsed.label}: Pago em ${paidDate} (Valor: R$ ${formattedValue}).` },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'PAID', monthYear: parsed.monthYear };
+    }
+
+    await sendMessage(
+      remoteJid,
+      { text: `❌ ${parsed.label}: Pendente. Chave Pix: ${config.pixKey}.` },
+      { quoted: msg },
+    );
+    return { handled: true, command, status: 'PENDING', monthYear: parsed.monthYear };
+  }
+
+  if (command === '!pagar') {
+    const currentStatus = db.getMemberStatus(member.jid, month);
+    if (currentStatus.paid) {
+      await sendMessage(
+        remoteJid,
+        {
+          text: `✅ Seu pagamento de *${monthLabel}* já consta como *PAGO* (ID \`${currentStatus.payment.transaction_id}\`).`,
+        },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'ALREADY_PAID' };
+    }
+
+    const imageRef = resolveReceiptImageMessage(msg, content);
+    if (!imageRef) {
+      await sendMessage(
+        remoteJid,
+        {
+          text: '📸 Envie a *foto do comprovante Pix* usando *!pagar* na legenda (ou responda a foto do comprovante com *!pagar*).',
+        },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'MISSING_IMAGE' };
+    }
+
+    let imageBuffer;
+    try {
+      imageBuffer = await downloadImage(imageRef.downloadTarget);
+    } catch (err) {
+      logger.error('[!pagar] Erro ao baixar imagem do comprovante:', err);
+      await sendMessage(
+        remoteJid,
+        { text: '❌ Não consegui baixar a imagem do comprovante. Tente enviar novamente.' },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'DOWNLOAD_ERROR' };
+    }
+
+    let validation;
+    try {
+      validation = await validateReceipt({
+        imageBuffer,
+        mimeType: imageRef.mimeType,
+        expectedAmount: config.expectedAmount,
+        recipientName: config.recipientName,
+        db,
+        apiKey: config.geminiApiKey,
+        model: config.geminiModel,
+      });
+    } catch (err) {
+      logger.error('[!pagar] Erro ao consultar Gemini:', err);
+      await sendMessage(
+        remoteJid,
+        { text: '❌ Ocorreu um erro ao analisar o comprovante com o Gemini. Tente novamente em instantes.' },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'GEMINI_ERROR' };
+    }
+
+    if (!validation.valid) {
+      await sendMessage(
+        remoteJid,
+        { text: `❌ *Comprovante recusado:* ${validation.reason}` },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: validation.code };
+    }
+
+    try {
+      db.recordPayment({
+        memberJid: member.jid,
+        monthYear: month,
+        amount: validation.receipt.valor,
+        paymentDate: validation.receipt.data,
+        recipient: validation.receipt.destinatario,
+        transactionId: validation.receipt.id_transacao,
+      });
+    } catch (err) {
+      if (err?.code === 'DUPLICATE_TRANSACTION' || err?.code === 'ALREADY_PAID') {
+        await sendMessage(remoteJid, { text: `❌ ${err.message}` }, { quoted: msg });
+        return { handled: true, command, status: err.code };
+      }
+      throw err;
+    }
+
+    await sendMessage(remoteJid, {
+      react: {
+        text: '✅',
+        key: msg.key,
+      },
+    });
+
+    await sendMessage(
+      remoteJid,
+      {
+        text: [
+          `✅ *Pagamento de ${monthLabel} confirmado!*`,
+          `💰 Valor: ${formatBRL(validation.receipt.valor)}`,
+          validation.receipt.data ? `📅 Data: ${validation.receipt.data}` : null,
+          `🧾 ID: \`${validation.receipt.id_transacao}\``,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      },
+      { quoted: msg },
+    );
+
+    return { handled: true, command, status: 'RECORDED' };
+  }
+
+  if (command === '!resumo') {
+    if (!isAdminSender(sender, config.adminJid, db)) {
+      await sendMessage(
+        remoteJid,
+        { text: '🔒 Apenas o administrador do grupo pode usar o comando *!resumo*.' },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'FORBIDDEN' };
+    }
+
+    if (typeof syncGroupMembers === 'function') {
+      try {
+        await syncGroupMembers();
+      } catch (err) {
+        logger.warn('[!resumo] Não foi possível sincronizar participantes agora:', err.message);
+      }
+    }
+
+    const summary = db.getMonthlySummary(month, { excludeJids: getExcludeJids() });
+    if (summary.length === 0) {
+      await sendMessage(
+        remoteJid,
+        { text: `📊 *Resumo — ${monthLabel}*\n\nNenhum membro cadastrado ainda.` },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'EMPTY' };
+    }
+
+    const paidList = summary.filter((m) => m.paid);
+    const pendingList = summary.filter((m) => !m.paid);
+    const totalCollected = paidList.reduce((acc, m) => acc + Number(m.payment.amount), 0);
+    const mentions = summary.map((m) => m.mention_jid || m.jid);
+
+    const lines = [
+      `📊 *Resumo YouTube Família — ${monthLabel}*`,
+      `✅ Pagos: *${paidList.length}/${summary.length}* | ⏳ Pendentes: *${pendingList.length}*`,
+      `💰 Arrecadado: *${formatBRL(totalCollected)}*`,
+      '',
+    ];
+
+    for (const item of summary) {
+      const mentionJid = item.mention_jid || item.jid;
+      const tag = `@${mentionJid.split('@')[0]}`;
+      const displayName = item.name ? ` (${item.name})` : '';
+
+      if (item.paid) {
+        lines.push(`✅ ${tag}${displayName} — Pago (${formatBRL(item.payment.amount)})`);
+      } else {
+        lines.push(`⏳ ${tag}${displayName} — Pendente`);
+      }
+    }
+
+    await sendMessage(remoteJid, { text: lines.join('\n'), mentions }, { quoted: msg });
+    return { handled: true, command, status: 'OK' };
+  }
+
+  return { handled: false, reason: 'UNHANDLED' };
+}
+
+/**
+ * Inicializa e mantém a conexão do bot com o WhatsApp via Baileys.
+ */
+async function startBot() {
+  const config = loadConfig();
+
+  const missingVars = [];
+  if (!config.pixKey) missingVars.push('PIX_KEY');
+  if (!config.expectedAmount || config.expectedAmount <= 0) missingVars.push('EXPECTED_AMOUNT');
+  if (!config.recipientName) missingVars.push('RECIPIENT_NAME');
+  if (!config.geminiApiKey) missingVars.push('GEMINI_API_KEY');
+  if (missingVars.length > 0) {
+    console.warn(`[Config] Variáveis recomendadas ausentes/inválidas no .env: ${missingVars.join(', ')}`);
+  }
+
+  const db = createDatabase(config.dbPath);
+  const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
+  const sentMessageIds = new Set();
+
+  let activeSocket = null;
+  let schedulerTask = null;
+  let reconnectTimer = null;
+
+  function trackSentMessage(res) {
+    const id = res?.key?.id;
+    if (!id) return;
+    sentMessageIds.add(id);
+    if (sentMessageIds.size > 500) {
+      const oldest = sentMessageIds.values().next().value;
+      sentMessageIds.delete(oldest);
+    }
+  }
+
+  function getExcludeJids() {
+    const list = [];
+    if (activeSocket?.user?.id) list.push(normalizeJid(activeSocket.user.id));
+    if (activeSocket?.user?.lid) list.push(normalizeJid(activeSocket.user.lid));
+    if (config.adminExempt && config.adminJid) list.push(config.adminJid);
+    return list;
+  }
+
+  async function syncGroupMembers() {
+    if (!activeSocket || !config.groupJid) return [];
+    const metadata = await activeSocket.groupMetadata(config.groupJid);
+    const participants = mapGroupParticipants(metadata.participants, getExcludeJids());
+    return db.syncMembers(participants);
+  }
+
+  async function connect() {
+    const { version } = await fetchLatestBaileysVersion();
+    const sock = makeWASocket({
+      version,
+      auth: state,
+      logger: baileysLogger,
+      browser: Browsers.ubuntu('YouTubeFamilyBot'),
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+    });
+
+    activeSocket = sock;
+    let pairingRequested = false;
+
+    async function sendTrackedMessage(jid, content, options) {
+      const res = await sock.sendMessage(jid, content, options);
+      trackSentMessage(res);
+      return res;
+    }
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (config.pairingPhone && !state.creds.registered && !pairingRequested && (connection === 'connecting' || qr)) {
+        pairingRequested = true;
+        try {
+          const code = await sock.requestPairingCode(config.pairingPhone);
+          const formatted = code?.match(/.{1,4}/g)?.join('-') ?? code;
+          console.log('\n==========================================');
+          console.log(`🔑 Pairing Code (${config.pairingPhone}): ${formatted}`);
+          console.log('No WhatsApp: Aparelhos conectados > Conectar aparelho > Conectar com número de telefone');
+          console.log('==========================================\n');
+        } catch (err) {
+          pairingRequested = false;
+          console.error('[Auth] Erro ao gerar Pairing Code:', err);
+        }
+      } else if (qr && !config.pairingPhone) {
+        console.log('\n📱 Escaneie o QR Code abaixo no WhatsApp (Aparelhos conectados):');
+        qrcode.generate(qr, { small: true });
+      }
+
+      if (connection === 'open') {
+        console.log(`[WhatsApp] Conectado com sucesso como ${normalizeJid(sock.user?.id)}.`);
+
+        if (config.groupJid) {
+          try {
+            const members = await syncGroupMembers();
+            console.log(`[Grupo] ${members.length} membro(s) sincronizado(s) de ${config.groupJid}.`);
+          } catch (err) {
+            console.error('[Grupo] Falha ao sincronizar participantes:', err.message);
+          }
+        } else {
+          console.log('[Setup] GROUP_JID não definido. Envie uma mensagem no grupo desejado para ver o JID no console.');
+        }
+
+        if (!schedulerTask) {
+          schedulerTask = startScheduler({
+            getSocket: () => activeSocket,
+            db,
+            config: {
+              ...config,
+              getExcludeJids,
+            },
+            syncGroupMembers,
+            logger: console,
+          });
+        }
+      }
+
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        console.warn(`[WhatsApp] Conexão encerrada (código: ${statusCode ?? 'desconhecido'}).`);
+
+        if (shouldReconnect) {
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(() => {
+            console.log('[WhatsApp] Reconectando...');
+            connect().catch((err) => console.error('[WhatsApp] Erro ao reconectar:', err));
+          }, 3000);
+        } else {
+          console.error('[WhatsApp] Sessão desconectada (loggedOut). Apague a pasta AUTH_DIR e autentique novamente.');
+        }
+      }
+    });
+
+    sock.ev.on('group-participants.update', async (event) => {
+      if (config.groupJid && event.id === config.groupJid) {
+        try {
+          await syncGroupMembers();
+          console.log(`[Grupo] Participantes atualizados (${event.action}).`);
+        } catch (err) {
+          console.error('[Grupo] Erro ao atualizar participantes:', err.message);
+        }
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+
+      for (const msg of messages) {
+        if (!msg.message) continue;
+        if (msg.key?.id && sentMessageIds.has(msg.key.id)) continue;
+
+        try {
+          await handleGroupMessage({
+            msg,
+            sock,
+            db,
+            config,
+            sendMessage: sendTrackedMessage,
+            downloadImage: (target) =>
+              downloadMediaMessage(
+                target,
+                'buffer',
+                {},
+                {
+                  logger: baileysLogger,
+                  reuploadRequest: sock.updateMediaMessage,
+                },
+              ),
+            syncGroupMembers,
+            getExcludeJids,
+            logger: console,
+          });
+        } catch (err) {
+          console.error('[Mensagem] Erro inesperado ao processar comando:', err);
+        }
+      }
+    });
+  }
+
+  const shutdown = () => {
+    console.log('\n[Bot] Encerrando...');
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (schedulerTask) schedulerTask.stop();
+    db.close();
+    process.exit(0);
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  await connect();
+}
+
+const isMainModule =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMainModule) {
+  startBot().catch((err) => {
+    console.error('[Bot] Erro fatal na inicialização:', err);
+    process.exit(1);
+  });
+}
