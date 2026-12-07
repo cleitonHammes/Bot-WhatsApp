@@ -2,7 +2,6 @@ import 'dotenv/config';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import makeWASocket, {
-  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
@@ -32,7 +31,7 @@ export function loadConfig(env = process.env) {
     adminJid: adminJidRaw ? normalizeJid(adminJidRaw) : '',
     geminiApiKey: (env.GEMINI_API_KEY ?? '').trim(),
     geminiModel: (env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim(),
-    pairingPhone: (env.PAIRING_PHONE ?? '').replace(/\D/g, ''),
+    pairingPhone: String(env.PAIRING_PHONE ?? '').replace(/\D/g, ''),
     dueDay: Number.parseInt(env.DUE_DAY ?? '10', 10),
     dueHour: Number.parseInt(env.DUE_HOUR ?? '9', 10),
     dueMinute: Number.parseInt(env.DUE_MINUTE ?? '0', 10),
@@ -657,6 +656,7 @@ async function startBot() {
   let activeSocket = null;
   let schedulerTask = null;
   let reconnectTimer = null;
+  let pairingTimer = null;
 
   function trackSentMessage(res) {
     const id = res?.key?.id;
@@ -689,13 +689,15 @@ async function startBot() {
       version,
       auth: state,
       logger: baileysLogger,
-      browser: Browsers.ubuntu('YouTubeFamilyBot'),
+      browser: ['Ubuntu', 'Chrome', '20.0.04'],
+      printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: false,
     });
 
     activeSocket = sock;
     let pairingRequested = false;
+    const pairingPhone = String(config.pairingPhone || process.env.PAIRING_PHONE || '').replace(/\D/g, '');
 
     async function sendTrackedMessage(jid, content, options) {
       const res = await sock.sendMessage(jid, content, options);
@@ -714,20 +716,26 @@ async function startBot() {
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
 
-      if (config.pairingPhone && !state.creds.registered && !pairingRequested && (connection === 'connecting' || qr)) {
+      if (qr && pairingPhone && !sock.authState.creds.registered && !pairingRequested) {
         pairingRequested = true;
-        try {
-          const code = await sock.requestPairingCode(config.pairingPhone);
-          const formatted = code?.match(/.{1,4}/g)?.join('-') ?? code;
-          console.log('\n==========================================');
-          console.log(`🔑 Pairing Code (${config.pairingPhone}): ${formatted}`);
-          console.log('No WhatsApp: Aparelhos conectados > Conectar aparelho > Conectar com número de telefone');
-          console.log('==========================================\n');
-        } catch (err) {
-          pairingRequested = false;
-          console.error('[Auth] Erro ao gerar Pairing Code:', err);
-        }
-      } else if (qr && !config.pairingPhone) {
+        if (pairingTimer) clearTimeout(pairingTimer);
+        pairingTimer = setTimeout(async () => {
+          pairingTimer = null;
+          if (activeSocket !== sock || sock.authState.creds.registered) {
+            return;
+          }
+          try {
+            const code = await sock.requestPairingCode(pairingPhone);
+            const formatted = code?.match(/.{1,4}/g)?.join('-') ?? code;
+            console.log('\n==========================================');
+            console.log(`🔑 Pairing Code (${pairingPhone}): ${formatted}`);
+            console.log('No WhatsApp: Aparelhos conectados > Conectar aparelho > Conectar com número de telefone');
+            console.log('==========================================\n');
+          } catch (err) {
+            console.error('[Auth] Erro ao gerar Pairing Code:', err);
+          }
+        }, 3000);
+      } else if (qr && !pairingPhone) {
         console.log('\n📱 Escaneie o QR Code abaixo no WhatsApp (Aparelhos conectados):');
         qrcode.generate(qr, { small: true });
       }
@@ -761,6 +769,10 @@ async function startBot() {
       }
 
       if (connection === 'close') {
+        if (pairingTimer) {
+          clearTimeout(pairingTimer);
+          pairingTimer = null;
+        }
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
         console.warn(`[WhatsApp] Conexão encerrada (código: ${statusCode ?? 'desconhecido'}).`);
@@ -826,6 +838,7 @@ async function startBot() {
   const shutdown = () => {
     console.log('\n[Bot] Encerrando...');
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (pairingTimer) clearTimeout(pairingTimer);
     if (schedulerTask) schedulerTask.stop();
     if (healthServer) healthServer.close();
     db.close();
