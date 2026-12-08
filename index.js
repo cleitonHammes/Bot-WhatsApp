@@ -310,6 +310,7 @@ export function buildHelpMessage() {
     '🤖 *Comandos disponíveis — YouTube Família Bot*',
     '',
     '• *!ajuda* — Mostra esta lista de comandos.',
+    '• *!pix* — Envia apenas a chave Pix limpa para copiar direto.',
     '• *!status* — Verifica se seu pagamento do mês atual está pago ou pendente (exibe valor e chave Pix).',
     '• *!mes <mês> [ano]* — Consulta o status de um mês específico (ex: `!mes agosto`, `!mes 08`, `!mes março 2025`).',
     '• *!pagar* — Valida seu comprovante Pix automaticamente (envie na legenda da foto ou respondendo à imagem do comprovante).',
@@ -318,7 +319,7 @@ export function buildHelpMessage() {
 }
 
 /**
- * Processa comandos (!ajuda, !status, !mes, !pagar, !resumo) recebidos no grupo configurado.
+ * Processa comandos (!ajuda, !pix, !status, !mes, !pagar, !resumo) recebidos no grupo configurado.
  */
 export async function handleGroupMessage({
   msg,
@@ -348,7 +349,7 @@ export async function handleGroupMessage({
   }
 
   const { command, args, content } = extractTextAndCommand(msg.message);
-  if (!command || !['!ajuda', '!status', '!mes', '!pagar', '!resumo'].includes(command)) {
+  if (!command || !['!ajuda', '!pix', '!status', '!mes', '!pagar', '!resumo'].includes(command)) {
     return { handled: false, reason: 'NOT_COMMAND' };
   }
 
@@ -374,6 +375,21 @@ export async function handleGroupMessage({
 
   if (command === '!ajuda') {
     await sendMessage(remoteJid, { text: buildHelpMessage() }, { quoted: msg });
+    return { handled: true, command, status: 'OK' };
+  }
+
+  if (command === '!pix') {
+    const cleanPixKey = formatPixKey(config.pixKey || process.env.PIX_KEY);
+    if (!cleanPixKey) {
+      await sendMessage(
+        remoteJid,
+        { text: '⚠️ Chave Pix não configurada no momento.' },
+        { quoted: msg },
+      );
+      return { handled: true, command, status: 'MISSING_PIX_KEY' };
+    }
+
+    await sendMessage(remoteJid, { text: cleanPixKey });
     return { handled: true, command, status: 'OK' };
   }
 

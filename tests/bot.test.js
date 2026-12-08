@@ -198,10 +198,28 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
     });
     assert.equal(helpRes.status, 'OK');
     assert.match(sent.at(-1).payload.text, /!ajuda/);
+    assert.match(sent.at(-1).payload.text, /!pix/);
     assert.match(sent.at(-1).payload.text, /!status/);
     assert.match(sent.at(-1).payload.text, /!mes/);
     assert.match(sent.at(-1).payload.text, /!pagar/);
     assert.match(sent.at(-1).payload.text, /!resumo/);
+
+    // !pix liberado para qualquer membro, retorna apenas a chave Pix limpa
+    const pixRes = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'm1b' },
+        pushName: 'Maria',
+        message: { conversation: '!pix' },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.alloc(0),
+      now,
+    });
+    assert.equal(pixRes.status, 'OK');
+    assert.equal(sent.at(-1).payload.text, 'pix@teste.com');
 
     // !status pendente
     const statusPending = await handleGroupMessage({

@@ -4,7 +4,7 @@ Bot leve em Node.js para gerenciar o rateio mensal do **YouTube Família** em um
 
 ## Estrutura do projeto
 
-- `index.js` — Conexão com o WhatsApp via `@whiskeysockets/baileys` (QR Code ou Pairing Code), servidor HTTP nativo de health check (`PORT || 3000`), sincronização de participantes do grupo e comandos (`!ajuda`, `!status`, `!mes`, `!pagar`, `!resumo`).
+- `index.js` — Conexão com o WhatsApp via `@whiskeysockets/baileys` (QR Code ou Pairing Code), servidor HTTP nativo de health check (`PORT || 3000`), sincronização de participantes do grupo e comandos (`!ajuda`, `!pix`, `!status`, `!mes`, `!pagar`, `!resumo`).
 - `database.js` — Persistência em nuvem no Turso com `@libsql/client` (`members` e `payments`, com trava de unicidade para `transaction_id` e `(member_jid, month_year)`).
 - `turso-auth.js` — Implementação customizada `useTursoAuthState` que armazena credenciais e chaves da sessão do Baileys na tabela `baileys_auth` no Turso (com `BufferJSON`), eliminando a dependência de disco local.
 - `validator.js` — Extração estruturada de comprovantes Pix (`{ valor, data, destinatario, id_transacao }`) via `@google/genai` e validação contra `.env` e Turso.
@@ -46,6 +46,7 @@ Se você ainda não sabe o JID do grupo, deixe `GROUP_JID=` vazio, inicie o bot 
 ## Comandos no grupo
 
 - `!ajuda` — Exibe a lista completa de comandos disponíveis do bot e como utilizá-los.
+- `!pix` — Envia apenas a chave Pix limpa (sem texto adicional nem formatação) para copiar direto.
 - `!status` — Consulta o mês atual no Turso e informa se você está **Pago** ou **Pendente** (exibindo a chave Pix e o valor da cota).
 - `!mes <mês> [ano]` — Consulta o status de um mês específico (aceita nome completo como `agosto`/`março`, abreviação como `ago`, ou número como `08`/`8`; se o ano for omitido, usa o ano atual).
 - `!pagar` *(enviado como legenda da foto do comprovante Pix, ou respondendo à foto)* — Lê a imagem com o Gemini, valida valor, destinatário e unicidade do `id_transacao`, registra o pagamento no Turso e reage com ✅.
