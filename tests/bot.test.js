@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
 import { createDatabase } from '../database.js';
+import { runFix2026Once } from '../fix-2026.js';
 import { handleGroupMessage, loadConfig, startHealthServer } from '../index.js';
 import { sendDueDayReminders } from '../scheduler.js';
 import { MONTHS_2026, runSeed2026Once } from '../seed-2026.js';
@@ -770,6 +771,59 @@ test('runSeed2026Once: define os 3 integrantes, quita 12 meses de 2026, roda 1x 
     assert.equal(linkedTiago.name, 'Tiago José Hammes');
     assert.deepEqual(await db.getPaidMonthsForMember(tiagoRealJid), MONTHS_2026);
     assert.equal(await db.findMemberByIdentifier('seed-tiago-jose-hammes@local'), null);
+  } finally {
+    db.close();
+  }
+});
+
+test('runFix2026Once: remove 2026-12 de todos, exclui Cleiton, roda 1x e preserva baileys_auth', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    // 1) Sessão do Baileys (deve ficar intacta)
+    const auth = await useTursoAuthState(db.client);
+    const originalPubKey = Buffer.from(auth.state.creds.noiseKey.public);
+    await auth.saveCreds();
+
+    const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+    const cleitonJid = '5541999990001@s.whatsapp.net';
+    await db.upsertMember({ jid: cleitonJid, name: 'Cleiton Jhonatan Hammes' });
+
+    // Aplica o seed anterior (3 membros + 12 meses de 2026)
+    await runSeed2026Once(db, { adminJid: cleitonJid, expectedAmount: 15 }, silentLogger);
+
+    // Aplica o ajuste único
+    const fix1 = await runFix2026Once(db, { adminJid: cleitonJid }, silentLogger);
+    assert.equal(fix1.applied, true);
+    assert.deepEqual(fix1.removedMemberJids, [cleitonJid]);
+
+    // Cleiton foi removido junto com seus pagamentos
+    assert.equal(await db.findMemberByIdentifier(cleitonJid), null);
+    assert.deepEqual(await db.getPaidMonthsForMember(cleitonJid), []);
+
+    // Restam apenas Tiago e Gabriel, pendentes em 2026-12 e pagos de 2026-01 a 2026-11
+    const summaryDec = await db.getMonthlySummary('2026-12');
+    assert.equal(summaryDec.length, 2);
+    assert.deepEqual(
+      summaryDec.map((m) => m.name).sort(),
+      ['Gabriel Anhaia Drabecki', 'Tiago José Hammes'],
+    );
+    for (const member of summaryDec) {
+      assert.equal(member.paid, false);
+      const paidMonths = await db.getPaidMonthsForMember(member.jid);
+      assert.equal(paidMonths.length, 11);
+      assert.equal(paidMonths.includes('2026-12'), false);
+      assert.equal(paidMonths[0], '2026-01');
+      assert.equal(paidMonths[10], '2026-11');
+    }
+
+    // baileys_auth preservada
+    const authAfter = await useTursoAuthState(db.client);
+    assert.deepEqual(Buffer.from(authAfter.state.creds.noiseKey.public), originalPubKey);
+
+    // Segunda execução não roda novamente
+    const fix2 = await runFix2026Once(db, { adminJid: cleitonJid }, silentLogger);
+    assert.equal(fix2.applied, false);
+    assert.equal(fix2.reason, 'ALREADY_APPLIED');
   } finally {
     db.close();
   }

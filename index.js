@@ -11,8 +11,8 @@ import makeWASocket, {
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import { createDatabase, formatBRL, formatPixKey, getCurrentMonth } from './database.js';
+import { runFix2026Once } from './fix-2026.js';
 import { formatMonthLabel, startScheduler } from './scheduler.js';
-import { runSeed2026Once } from './seed-2026.js';
 import { useTursoAuthState } from './turso-auth.js';
 import { validatePixReceipt } from './validator.js';
 
@@ -846,7 +846,7 @@ async function startBot() {
     url: config.tursoUrl,
     authToken: config.tursoAuthToken,
   });
-  await runSeed2026Once(db, config, console);
+  await runFix2026Once(db, config, console);
   const { state, saveCreds } = await useTursoAuthState(db.client);
   const sentMessageIds = new Set();
 
