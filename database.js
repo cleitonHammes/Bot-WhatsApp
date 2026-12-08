@@ -75,6 +75,17 @@ export function formatBRL(amount) {
 }
 
 /**
+ * Formata a chave Pix entre parênteses (ex: "(chave@exemplo.com)"), evitando parênteses duplicados.
+ * @param {string} pixKey
+ * @returns {string}
+ */
+export function formatPixKey(pixKey) {
+  const trimmed = String(pixKey ?? '').trim();
+  if (!trimmed) return '';
+  return trimmed.startsWith('(') && trimmed.endsWith(')') ? trimmed : `(${trimmed})`;
+}
+
+/**
  * Converte um ResultSet do @libsql/client em array de objetos simples.
  */
 function mapRows(result) {

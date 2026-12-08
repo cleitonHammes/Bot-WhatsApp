@@ -9,7 +9,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
-import { createDatabase, formatBRL, getCurrentMonth } from './database.js';
+import { createDatabase, formatBRL, formatPixKey, getCurrentMonth } from './database.js';
 import { formatMonthLabel, startScheduler } from './scheduler.js';
 import { useTursoAuthState } from './turso-auth.js';
 import { validatePixReceipt } from './validator.js';
@@ -403,7 +403,7 @@ export async function handleGroupMessage({
       `💰 *Valor da cota:* ${formatBRL(config.expectedAmount)}`,
       creditBalance > 0 ? `💳 *Crédito acumulado:* ${formatBRL(creditBalance)}` : null,
       creditBalance > 0 ? `💵 *Valor restante para quitar:* ${formatBRL(remainingToPay)}` : null,
-      `🔑 *Chave Pix:* ${config.pixKey}`,
+      `🔑 *Chave Pix:* ${formatPixKey(config.pixKey)}`,
       `👤 *Favorecido:* ${config.recipientName}`,
       '',
       'Após transferir, envie a foto do comprovante aqui com a legenda *!pagar*.',
@@ -440,7 +440,7 @@ export async function handleGroupMessage({
 
     await sendMessage(
       remoteJid,
-      { text: `❌ ${parsed.label}: Pendente. Chave Pix: ${config.pixKey}.` },
+      { text: `❌ ${parsed.label}: Pendente. Chave Pix: ${formatPixKey(config.pixKey)}.` },
       { quoted: msg },
     );
     return { handled: true, command, status: 'PENDING', monthYear: parsed.monthYear };

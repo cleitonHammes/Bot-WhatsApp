@@ -1,5 +1,5 @@
 import cron from 'node-cron';
-import { formatBRL, getCurrentMonth } from './database.js';
+import { formatBRL, formatPixKey, getCurrentMonth } from './database.js';
 
 /**
  * Monta a expressão cron mensal para o dia do vencimento.
@@ -84,7 +84,7 @@ export async function sendDueDayReminders({
     mentionTags,
     '',
     `💰 *Valor da cota:* ${formatBRL(expectedAmount)}`,
-    `🔑 *Chave Pix:* ${pixKey}`,
+    `🔑 *Chave Pix:* ${formatPixKey(pixKey)}`,
     `👤 *Favorecido:* ${recipientName}`,
     '',
     'Envie a foto do comprovante aqui no grupo com a legenda *!pagar* para dar baixa automaticamente.',

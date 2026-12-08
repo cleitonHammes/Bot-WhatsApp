@@ -218,6 +218,24 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
       now,
     });
     assert.equal(statusPending.status, 'PENDING');
+    assert.match(sent.at(-1).payload.text, /\(pix@teste\.com\)/);
+
+    // !mes pendente também exibe chave Pix entre parênteses
+    const mesPending = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'm2b' },
+        pushName: 'Maria',
+        message: { conversation: '!mes agosto' },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.alloc(0),
+      now,
+    });
+    assert.equal(mesPending.status, 'PENDING');
+    assert.match(sent.at(-1).payload.text, /\(pix@teste\.com\)/);
 
     // !pagar válido
     const payRes = await handleGroupMessage({
@@ -294,6 +312,7 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
     assert.equal(reminderRes.sent, true);
     assert.deepEqual(reminderRes.mentions, [adminJid]);
     assert.equal(reminderMessages.length, 1);
+    assert.match(reminderMessages[0].payload.text, /\(pix@teste\.com\)/);
   } finally {
     db.close();
   }
