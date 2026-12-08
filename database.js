@@ -229,6 +229,41 @@ export async function createDatabase(options = {}) {
     return mapFirstRow(res);
   }
 
+  async function findSeedMemberByName(name, executor = client) {
+    const clean = String(name ?? '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) return null;
+
+    const incomingTokens = new Set(clean.split(' '));
+    if (incomingTokens.has('thiago')) incomingTokens.add('tiago');
+    if (incomingTokens.has('tiago')) incomingTokens.add('thiago');
+
+    const res = await executor.execute(
+      "SELECT * FROM members WHERE jid LIKE 'seed-%@local'",
+    );
+    const seedRows = mapRows(res);
+
+    for (const row of seedRows) {
+      const seedNorm = String(row.name ?? '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const firstToken = seedNorm.split(' ')[0];
+      if (firstToken && incomingTokens.has(firstToken)) {
+        return row;
+      }
+    }
+    return null;
+  }
+
   async function upsertMember(
     { jid, lid = null, mentionJid = null, name = null, active = 1 },
     executor = client,
@@ -242,18 +277,19 @@ export async function createDatabase(options = {}) {
     const cleanName = name ? String(name).trim() : null;
     const activeInt = active ? 1 : 0;
 
+    const existingByJid = await findByJid(jid, executor);
+
     // Caso o membro tenha sido salvo anteriormente apenas pelo LID e agora recebemos o mesmo LID
-    if (cleanLid) {
-      const existingByJid = await findByJid(jid, executor);
+    if (cleanLid && !existingByJid) {
       const existingByLid = await findByLid(cleanLid, executor);
 
-      if (!existingByJid && existingByLid) {
+      if (existingByLid) {
         await executor.execute({
           sql: `
             UPDATE members
             SET
               mention_jid = ?,
-              name = COALESCE(NULLIF(?, ''), name),
+              name = COALESCE(NULLIF(name, ''), NULLIF(?, '')),
               active = ?,
               updated_at = datetime('now')
             WHERE lid = ?
@@ -264,6 +300,46 @@ export async function createDatabase(options = {}) {
       }
     }
 
+    // Caso exista um registro inicial (seed-%@local) correspondente pelo nome, vincula ao JID real do WhatsApp
+    if (!existingByJid && cleanName && !String(jid).startsWith('seed-')) {
+      const seedMember = await findSeedMemberByName(cleanName, executor);
+      if (seedMember) {
+        await client.batch(
+          [
+            {
+              sql: `
+                INSERT INTO members (jid, lid, mention_jid, name, active, credit_balance, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+              `,
+              args: [
+                jid,
+                cleanLid,
+                cleanMention,
+                seedMember.name || cleanName,
+                activeInt,
+                Number(seedMember.credit_balance ?? 0),
+                seedMember.created_at,
+              ],
+            },
+            {
+              sql: 'UPDATE payments SET member_jid = ? WHERE member_jid = ?',
+              args: [jid, seedMember.jid],
+            },
+            {
+              sql: 'UPDATE transactions SET member_jid = ? WHERE member_jid = ?',
+              args: [jid, seedMember.jid],
+            },
+            {
+              sql: 'DELETE FROM members WHERE jid = ?',
+              args: [seedMember.jid],
+            },
+          ],
+          'write',
+        );
+        return findByJid(jid, executor);
+      }
+    }
+
     await executor.execute({
       sql: `
         INSERT INTO members (jid, lid, mention_jid, name, active, updated_at)
@@ -271,7 +347,7 @@ export async function createDatabase(options = {}) {
         ON CONFLICT(jid) DO UPDATE SET
           lid = COALESCE(excluded.lid, members.lid),
           mention_jid = excluded.mention_jid,
-          name = COALESCE(NULLIF(excluded.name, ''), members.name),
+          name = COALESCE(NULLIF(members.name, ''), NULLIF(excluded.name, '')),
           active = excluded.active,
           updated_at = datetime('now')
       `,
@@ -288,7 +364,10 @@ export async function createDatabase(options = {}) {
     const existingLids = new Set(existingRows.map((row) => row.lid).filter(Boolean));
 
     const statements = [
-      { sql: "UPDATE members SET active = 0, updated_at = datetime('now')", args: [] },
+      {
+        sql: "UPDATE members SET active = 0, updated_at = datetime('now') WHERE jid NOT LIKE 'seed-%@local'",
+        args: [],
+      },
     ];
 
     for (const p of participants) {
@@ -303,7 +382,7 @@ export async function createDatabase(options = {}) {
             UPDATE members
             SET
               mention_jid = ?,
-              name = COALESCE(NULLIF(?, ''), name),
+              name = COALESCE(NULLIF(name, ''), NULLIF(?, '')),
               active = 1,
               updated_at = datetime('now')
             WHERE lid = ?
@@ -318,7 +397,7 @@ export async function createDatabase(options = {}) {
             ON CONFLICT(jid) DO UPDATE SET
               lid = COALESCE(excluded.lid, members.lid),
               mention_jid = excluded.mention_jid,
-              name = COALESCE(NULLIF(excluded.name, ''), members.name),
+              name = COALESCE(NULLIF(members.name, ''), NULLIF(excluded.name, '')),
               active = 1,
               updated_at = datetime('now')
           `,

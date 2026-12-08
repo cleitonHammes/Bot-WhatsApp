@@ -12,6 +12,7 @@ import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import { createDatabase, formatBRL, formatPixKey, getCurrentMonth } from './database.js';
 import { formatMonthLabel, startScheduler } from './scheduler.js';
+import { runSeed2026Once } from './seed-2026.js';
 import { useTursoAuthState } from './turso-auth.js';
 import { validatePixReceipt } from './validator.js';
 
@@ -372,7 +373,7 @@ export async function handleGroupMessage({
     jid: existing?.jid ?? sender.jid,
     lid: sender.lid ?? existing?.lid ?? null,
     mentionJid: existing?.mention_jid ?? sender.mentionJid,
-    name: sender.name ?? existing?.name ?? null,
+    name: existing?.name || sender.name || null,
     active: 1,
   });
 
@@ -845,6 +846,7 @@ async function startBot() {
     url: config.tursoUrl,
     authToken: config.tursoAuthToken,
   });
+  await runSeed2026Once(db, config, console);
   const { state, saveCreds } = await useTursoAuthState(db.client);
   const sentMessageIds = new Set();
 

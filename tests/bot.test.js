@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createDatabase } from '../database.js';
 import { handleGroupMessage, loadConfig, startHealthServer } from '../index.js';
 import { sendDueDayReminders } from '../scheduler.js';
+import { MONTHS_2026, runSeed2026Once } from '../seed-2026.js';
 import { useTursoAuthState } from '../turso-auth.js';
 
 function httpGet(port, path) {
@@ -690,6 +691,86 @@ test('GET /exportar-csv: protege por EXPORT_TOKEN e gera CSV com ; e UTF-8 BOM',
     assert.equal(unconfigured.statusCode, 503);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    db.close();
+  }
+});
+
+test('runSeed2026Once: define os 3 integrantes, quita 12 meses de 2026, roda 1x e preserva baileys_auth', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    // 1) Sessão do Baileys existente (NÃO pode ser alterada)
+    const auth = await useTursoAuthState(db.client);
+    const originalPubKey = Buffer.from(auth.state.creds.noiseKey.public);
+    await auth.saveCreds();
+
+    // 2) Membros antigos/testes + Cleiton já existente via ADMIN_JID
+    const cleitonJid = '5541999990001@s.whatsapp.net';
+    const oldTestJid = '5511888880000@s.whatsapp.net';
+    await db.upsertMember({ jid: cleitonJid, name: 'Cleiton' });
+    await db.upsertMember({ jid: oldTestJid, name: 'Usuario Teste Antigo' });
+    await db.recordPayment({
+      memberJid: oldTestJid,
+      monthYear: '2026-01',
+      amount: 10,
+      recipient: 'Teste',
+      transactionId: 'EOLDTEST1',
+    });
+
+    const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+
+    // 3) Executa carga única
+    const firstRun = await runSeed2026Once(
+      db,
+      {
+        adminJid: cleitonJid,
+        expectedAmount: 15,
+        recipientName: 'Cleiton Jhonatan Hammes',
+      },
+      silentLogger,
+    );
+    assert.equal(firstRun.applied, true);
+    assert.equal(firstRun.monthsCount, 12);
+
+    // Apenas os 3 integrantes existem
+    const summaryDec = await db.getMonthlySummary('2026-12');
+    assert.equal(summaryDec.length, 3);
+    assert.deepEqual(
+      summaryDec.map((m) => m.name).sort(),
+      ['Cleiton Jhonatan Hammes', 'Gabriel Anhaia Drabecki', 'Tiago José Hammes'],
+    );
+    assert.equal(await db.findMemberByIdentifier(oldTestJid), null);
+
+    // Cleiton manteve seu JID real do WhatsApp
+    const cleitonMember = await db.findMemberByIdentifier(cleitonJid);
+    assert.equal(cleitonMember.name, 'Cleiton Jhonatan Hammes');
+
+    // Todos os 12 meses de 2026 estão pagos para os 3 (36 registros)
+    for (const member of summaryDec) {
+      const paidMonths = await db.getPaidMonthsForMember(member.jid);
+      assert.deepEqual(paidMonths, MONTHS_2026);
+    }
+
+    // Tabela baileys_auth intacta
+    const authAfter = await useTursoAuthState(db.client);
+    assert.deepEqual(Buffer.from(authAfter.state.creds.noiseKey.public), originalPubKey);
+
+    // 4) Segunda execução é bloqueada pela trava em app_migrations
+    const secondRun = await runSeed2026Once(db, { adminJid: cleitonJid }, silentLogger);
+    assert.equal(secondRun.applied, false);
+    assert.equal(secondRun.reason, 'ALREADY_APPLIED');
+
+    // 5) Quando Tiago interagir com seu JID real do WhatsApp, herda os 12 meses pagos automaticamente
+    const tiagoRealJid = '5541999990002@s.whatsapp.net';
+    const linkedTiago = await db.upsertMember({
+      jid: tiagoRealJid,
+      name: 'Tiago',
+      active: 1,
+    });
+    assert.equal(linkedTiago.jid, tiagoRealJid);
+    assert.equal(linkedTiago.name, 'Tiago José Hammes');
+    assert.deepEqual(await db.getPaidMonthsForMember(tiagoRealJid), MONTHS_2026);
+    assert.equal(await db.findMemberByIdentifier('seed-tiago-jose-hammes@local'), null);
+  } finally {
     db.close();
   }
 });
