@@ -694,6 +694,28 @@ export async function createDatabase(options = {}) {
     return summary.filter((member) => !member.paid);
   }
 
+  async function getExportRows() {
+    const res = await client.execute(`
+      SELECT
+        m.name,
+        m.jid,
+        m.active,
+        m.credit_balance,
+        p.month_year,
+        p.amount,
+        p.payment_date,
+        p.recipient,
+        p.transaction_id,
+        p.created_at AS payment_created_at
+      FROM members m
+      LEFT JOIN payments p ON p.member_jid = m.jid
+      ORDER BY
+        COALESCE(NULLIF(m.name, ''), m.jid) COLLATE NOCASE ASC,
+        p.month_year ASC
+    `);
+    return mapRows(res);
+  }
+
   return {
     client,
     upsertMember,
@@ -708,6 +730,7 @@ export async function createDatabase(options = {}) {
     recordCascadingPayment,
     getMonthlySummary,
     getPendingMembers,
+    getExportRows,
     close: () => {
       if (ownsClient && typeof client.close === 'function') {
         client.close();

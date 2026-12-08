@@ -644,3 +644,53 @@ test('!pagar retry com backoff (5s e 10s) ao falhar chamada do Gemini', async ()
   }
 });
 
+test('GET /exportar-csv: protege por EXPORT_TOKEN e gera CSV com ; e UTF-8 BOM', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  await db.upsertMember({ jid: '5511999990001@s.whatsapp.net', name: 'José Ação' });
+  await db.upsertMember({ jid: '5511999990002@s.whatsapp.net', name: 'Maria; Silva' });
+  await db.recordCascadingPayment({
+    memberJid: '5511999990001@s.whatsapp.net',
+    currentMonth: '2026-12',
+    monthlyFee: 15,
+    amount: 20,
+    paymentDate: '2026-12-08',
+    recipient: 'Joao da Silva',
+    transactionId: 'ECSV0001',
+  });
+
+  let activeToken = 'segredo-super-123';
+  const server = startHealthServer(
+    0,
+    { info: () => {}, error: () => {} },
+    { getDb: () => db, getExportToken: () => activeToken },
+  );
+  await new Promise((resolve) => server.once('listening', resolve));
+  const { port } = server.address();
+
+  try {
+    // Sem token -> 401
+    const noToken = await httpGet(port, '/exportar-csv');
+    assert.equal(noToken.statusCode, 401);
+
+    // Token inválido -> 401
+    const wrongToken = await httpGet(port, '/exportar-csv?token=errado');
+    assert.equal(wrongToken.statusCode, 401);
+
+    // Token válido -> 200 com UTF-8 BOM, ; e dados de membros/créditos/pagamentos
+    const okRes = await httpGet(port, '/exportar-csv?token=segredo-super-123');
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.body.charCodeAt(0), 0xfeff);
+    assert.match(okRes.body, /Nome;JID;Ativo;Crédito Acumulado \(R\$\);Mês Referência;Status;/);
+    assert.match(okRes.body, /José Ação;5511999990001@s\.whatsapp\.net;Sim;5,00;2026-12;Pago;15,00;2026-12-08;Joao da Silva;ECSV0001;/);
+    assert.match(okRes.body, /"Maria; Silva";5511999990002@s\.whatsapp\.net;Sim;0,00;;Sem pagamento;/);
+
+    // Sem EXPORT_TOKEN configurado -> 503
+    activeToken = '';
+    const unconfigured = await httpGet(port, '/exportar-csv?token=qualquer');
+    assert.equal(unconfigured.statusCode, 503);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+  }
+});
+

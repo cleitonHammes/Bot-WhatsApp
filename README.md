@@ -33,6 +33,7 @@ Preencha as variáveis principais no `.env` (ou nas Environment Variables do Ren
 | `ADMIN_JID` | JID do administrador autorizado a executar `!resumo` (ex: `5511999999999@s.whatsapp.net`) |
 | `GEMINI_API_KEY` | Chave de API do Google Gemini |
 | `PORT` | Porta do servidor HTTP de health check (padrão `3000`, responde `200 OK` em qualquer rota) |
+| `EXPORT_TOKEN` | Token secreto para baixar a planilha em `GET /exportar-csv?token=SEU_TOKEN` |
 
 ### Conexão: QR Code ou Pairing Code
 

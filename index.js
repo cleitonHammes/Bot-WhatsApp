@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import makeWASocket, {
@@ -39,6 +40,7 @@ export function loadConfig(env = process.env) {
     adminExempt: String(env.ADMIN_EXEMPT ?? 'false').toLowerCase() === 'true',
     tursoUrl: (env.TURSO_URL ?? '').trim(),
     tursoAuthToken: (env.TURSO_AUTH_TOKEN ?? '').trim(),
+    exportToken: (env.EXPORT_TOKEN ?? '').trim(),
     port: Number.parseInt(env.PORT ?? '3000', 10) || 3000,
   };
 }
@@ -686,14 +688,125 @@ export async function handleGroupMessage({
   return { handled: false, reason: 'UNHANDLED' };
 }
 
+function escapeCsvCell(value) {
+  const text = value === null || value === undefined ? '' : String(value);
+  if (/[;"\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
+}
+
+function formatCsvDecimal(value) {
+  if (value === null || value === undefined || value === '') return '';
+  const num = Number(value);
+  return Number.isFinite(num) ? num.toFixed(2).replace('.', ',') : '';
+}
+
+function isTokenEqual(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(String(provided), 'utf8');
+  const b = Buffer.from(String(expected), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 /**
- * Inicia um servidor HTTP nativo para health check (Render/Koyeb) e ping 24/7 (UptimeRobot).
+ * Gera um CSV separado por ponto e vírgula (;) com UTF-8 BOM para abrir com acentos no Excel.
  */
-export function startHealthServer(port = process.env.PORT || 3000, logger = console) {
+export function buildPaymentsCsv(rows) {
+  const header = [
+    'Nome',
+    'JID',
+    'Ativo',
+    'Crédito Acumulado (R$)',
+    'Mês Referência',
+    'Status',
+    'Valor Pago (R$)',
+    'Data Pagamento',
+    'Destinatário',
+    'ID Transação',
+    'Registrado Em',
+  ];
+
+  const lines = [header.map(escapeCsvCell).join(';')];
+
+  for (const row of rows ?? []) {
+    const hasPayment = Boolean(row.month_year);
+    const cells = [
+      row.name ?? '',
+      row.jid ?? '',
+      row.active ? 'Sim' : 'Não',
+      formatCsvDecimal(row.credit_balance ?? 0),
+      row.month_year ?? '',
+      hasPayment ? 'Pago' : 'Sem pagamento',
+      hasPayment ? formatCsvDecimal(row.amount) : '',
+      row.payment_date ?? '',
+      row.recipient ?? '',
+      row.transaction_id ?? '',
+      row.payment_created_at ?? '',
+    ];
+    lines.push(cells.map(escapeCsvCell).join(';'));
+  }
+
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+/**
+ * Inicia um servidor HTTP nativo para health check (Render/Koyeb), ping 24/7 e exportação CSV.
+ */
+export function startHealthServer(
+  port = process.env.PORT || 3000,
+  logger = console,
+  { getDb = null, getExportToken = () => process.env.EXPORT_TOKEN } = {},
+) {
   const parsedPort = Number(port);
   const resolvedPort = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : 3000;
 
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://localhost');
+
+    if (req.method === 'GET' && reqUrl.pathname === '/exportar-csv') {
+      const expectedToken = String(
+        typeof getExportToken === 'function' ? (getExportToken() ?? '') : '',
+      ).trim();
+
+      if (!expectedToken) {
+        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('EXPORT_TOKEN não configurado.');
+        return;
+      }
+
+      const providedToken = (reqUrl.searchParams.get('token') ?? '').trim();
+      if (!isTokenEqual(providedToken, expectedToken)) {
+        res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Não autorizado.');
+        return;
+      }
+
+      const db = typeof getDb === 'function' ? getDb() : null;
+      if (!db || typeof db.getExportRows !== 'function') {
+        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Banco de dados indisponível no momento.');
+        return;
+      }
+
+      try {
+        const rows = await db.getExportRows();
+        const csv = buildPaymentsCsv(rows);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="pagamentos-rateio.csv"',
+          'Cache-Control': 'no-store',
+        });
+        res.end(csv);
+      } catch (err) {
+        logger.error('[HTTP] Erro ao exportar CSV:', err);
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Erro ao gerar exportação CSV.');
+      }
+      return;
+    }
+
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('OK');
   });
@@ -712,7 +825,11 @@ export function startHealthServer(port = process.env.PORT || 3000, logger = cons
  */
 async function startBot() {
   const config = loadConfig();
-  const healthServer = startHealthServer(config.port);
+  let db = null;
+  const healthServer = startHealthServer(config.port, console, {
+    getDb: () => db,
+    getExportToken: () => config.exportToken || process.env.EXPORT_TOKEN,
+  });
 
   const missingVars = [];
   if (!config.pixKey) missingVars.push('PIX_KEY');
@@ -724,7 +841,7 @@ async function startBot() {
     console.warn(`[Config] Variáveis recomendadas ausentes/inválidas no .env: ${missingVars.join(', ')}`);
   }
 
-  const db = await createDatabase({
+  db = await createDatabase({
     url: config.tursoUrl,
     authToken: config.tursoAuthToken,
   });
