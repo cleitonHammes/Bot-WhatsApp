@@ -5,6 +5,7 @@ import { runAdjust2026PaymentsOnce } from '../adjust-2026-payments.js';
 import { createDatabase } from '../database.js';
 import { runFix2026Once } from '../fix-2026.js';
 import { handleGroupMessage, loadConfig, startHealthServer } from '../index.js';
+import { runPurgeCleitonOnce } from '../purge-cleiton.js';
 import { sendDueDayReminders } from '../scheduler.js';
 import { MONTHS_2026, runSeed2026Once } from '../seed-2026.js';
 import { useTursoAuthState } from '../turso-auth.js';
@@ -699,7 +700,7 @@ test('GET /exportar-csv: protege por EXPORT_TOKEN e gera CSV com ; e UTF-8 BOM',
   }
 });
 
-test('runSeed2026Once: define os 3 integrantes, quita 12 meses de 2026, roda 1x e preserva baileys_auth', async () => {
+test('runSeed2026Once: define Tiago e Gabriel (sem Cleiton), quita 12 meses de 2026, roda 1x e preserva baileys_auth', async () => {
   const db = await createDatabase({ url: ':memory:' });
   try {
     // 1) Sessão do Baileys existente (NÃO pode ser alterada)
@@ -707,10 +708,8 @@ test('runSeed2026Once: define os 3 integrantes, quita 12 meses de 2026, roda 1x 
     const originalPubKey = Buffer.from(auth.state.creds.noiseKey.public);
     await auth.saveCreds();
 
-    // 2) Membros antigos/testes + Cleiton já existente via ADMIN_JID
-    const cleitonJid = '5541999990001@s.whatsapp.net';
+    // 2) Membros antigos/testes
     const oldTestJid = '5511888880000@s.whatsapp.net';
-    await db.upsertMember({ jid: cleitonJid, name: 'Cleiton' });
     await db.upsertMember({ jid: oldTestJid, name: 'Usuario Teste Antigo' });
     await db.recordPayment({
       memberJid: oldTestJid,
@@ -726,29 +725,24 @@ test('runSeed2026Once: define os 3 integrantes, quita 12 meses de 2026, roda 1x 
     const firstRun = await runSeed2026Once(
       db,
       {
-        adminJid: cleitonJid,
         expectedAmount: 15,
-        recipientName: 'Cleiton Jhonatan Hammes',
+        recipientName: 'Titular',
       },
       silentLogger,
     );
     assert.equal(firstRun.applied, true);
     assert.equal(firstRun.monthsCount, 12);
 
-    // Apenas os 3 integrantes existem
+    // Apenas Tiago e Gabriel existem (Cleiton não é inserido)
     const summaryDec = await db.getMonthlySummary('2026-12');
-    assert.equal(summaryDec.length, 3);
+    assert.equal(summaryDec.length, 2);
     assert.deepEqual(
       summaryDec.map((m) => m.name).sort(),
-      ['Cleiton Jhonatan Hammes', 'Gabriel Anhaia Drabecki', 'Tiago José Hammes'],
+      ['Gabriel Anhaia Drabecki', 'Tiago José Hammes'],
     );
     assert.equal(await db.findMemberByIdentifier(oldTestJid), null);
 
-    // Cleiton manteve seu JID real do WhatsApp
-    const cleitonMember = await db.findMemberByIdentifier(cleitonJid);
-    assert.equal(cleitonMember.name, 'Cleiton Jhonatan Hammes');
-
-    // Todos os 12 meses de 2026 estão pagos para os 3 (36 registros)
+    // Todos os 12 meses de 2026 estão pagos para os 2
     for (const member of summaryDec) {
       const paidMonths = await db.getPaidMonthsForMember(member.jid);
       assert.deepEqual(paidMonths, MONTHS_2026);
@@ -759,7 +753,7 @@ test('runSeed2026Once: define os 3 integrantes, quita 12 meses de 2026, roda 1x 
     assert.deepEqual(Buffer.from(authAfter.state.creds.noiseKey.public), originalPubKey);
 
     // 4) Segunda execução é bloqueada pela trava em app_migrations
-    const secondRun = await runSeed2026Once(db, { adminJid: cleitonJid }, silentLogger);
+    const secondRun = await runSeed2026Once(db, {}, silentLogger);
     assert.equal(secondRun.applied, false);
     assert.equal(secondRun.reason, 'ALREADY_APPLIED');
 
@@ -789,10 +783,17 @@ test('runFix2026Once: remove 2026-12 de todos, exclui Cleiton, roda 1x e preserv
 
     const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
     const cleitonJid = '5541999990001@s.whatsapp.net';
-    await db.upsertMember({ jid: cleitonJid, name: 'Cleiton Jhonatan Hammes' });
 
-    // Aplica o seed anterior (3 membros + 12 meses de 2026)
-    await runSeed2026Once(db, { adminJid: cleitonJid, expectedAmount: 15 }, silentLogger);
+    // Aplica o seed anterior (Tiago e Gabriel + 12 meses de 2026) e simula Cleiton presente
+    await runSeed2026Once(db, { expectedAmount: 15 }, silentLogger);
+    await db.upsertMember({ jid: cleitonJid, name: 'Cleiton Jhonatan Hammes' });
+    await db.recordPayment({
+      memberJid: cleitonJid,
+      monthYear: '2026-12',
+      amount: 15,
+      recipient: 'Titular',
+      transactionId: 'ECLEITON12',
+    });
 
     // Aplica o ajuste único
     const fix1 = await runFix2026Once(db, { adminJid: cleitonJid }, silentLogger);
@@ -901,6 +902,95 @@ test('runAdjust2026PaymentsOnce: Gabriel (jan-out pagos, nov-dez pendentes) e Ti
     const second = await runAdjust2026PaymentsOnce(db, { expectedAmount: 15 }, silentLogger);
     assert.equal(second.applied, false);
     assert.equal(second.reason, 'ALREADY_APPLIED');
+  } finally {
+    db.close();
+  }
+});
+
+test('runPurgeCleitonOnce: remove qualquer variação de Cleiton (LIKE %cleiton%), preserva baileys_auth e não recria admin isento', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    const auth = await useTursoAuthState(db.client);
+    const originalPubKey = Buffer.from(auth.state.creds.noiseKey.public);
+    await auth.saveCreds();
+
+    const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+    const cleitonJid1 = '5541999990001@s.whatsapp.net';
+    const cleitonJid2 = 'seed-cleiton-jhonatan-hammes@local';
+    const tiagoJid = '5541999990002@s.whatsapp.net';
+
+    await db.upsertMember({ jid: cleitonJid1, name: '  CLEITON Jhonatan Hammes  ' });
+    await db.upsertMember({ jid: cleitonJid2, name: 'cleiton' });
+    await db.upsertMember({ jid: tiagoJid, name: 'Tiago José Hammes' });
+
+    await db.recordPayment({
+      memberJid: cleitonJid1,
+      monthYear: '2026-10',
+      amount: 15,
+      recipient: 'Titular',
+      transactionId: 'ECLEI10',
+    });
+    await db.recordPayment({
+      memberJid: tiagoJid,
+      monthYear: '2026-10',
+      amount: 15,
+      recipient: 'Titular',
+      transactionId: 'ETIA10',
+    });
+
+    const res1 = await runPurgeCleitonOnce(db, silentLogger);
+    assert.equal(res1.applied, true);
+    assert.equal(res1.deletedMembers, 2);
+    assert.equal(res1.deletedPayments, 1);
+
+    assert.equal(await db.findMemberByIdentifier(cleitonJid1), null);
+    assert.equal(await db.findMemberByIdentifier(cleitonJid2), null);
+    assert.deepEqual(await db.getPaidMonthsForMember(cleitonJid1), []);
+
+    // Tiago e seus pagamentos permanecem intactos
+    assert.equal((await db.findMemberByIdentifier(tiagoJid))?.name, 'Tiago José Hammes');
+    assert.deepEqual(await db.getPaidMonthsForMember(tiagoJid), ['2026-10']);
+
+    // baileys_auth intacta
+    const authAfter = await useTursoAuthState(db.client);
+    assert.deepEqual(Buffer.from(authAfter.state.creds.noiseKey.public), originalPubKey);
+
+    // Trava impede segunda execução
+    const res2 = await runPurgeCleitonOnce(db, silentLogger);
+    assert.equal(res2.applied, false);
+    assert.equal(res2.reason, 'ALREADY_APPLIED');
+
+    // Admin isento (ADMIN_EXEMPT=true) rodando !resumo não recria o admin em members
+    const groupJid = '120363012345678901@g.us';
+    const config = loadConfig({
+      PIX_KEY: 'pix@teste.com',
+      EXPECTED_AMOUNT: '15',
+      RECIPIENT_NAME: 'Titular',
+      GROUP_JID: groupJid,
+      ADMIN_JID: cleitonJid1,
+      ADMIN_EXEMPT: 'true',
+      TURSO_URL: ':memory:',
+    });
+    const sent = [];
+    const resumoRes = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: cleitonJid1, id: 'adm-resumo' },
+        pushName: 'Cleiton Jhonatan Hammes',
+        message: { conversation: '!resumo' },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage: async (jid, payload) => {
+        sent.push({ jid, payload });
+        return { key: { id: `s-${sent.length}` } };
+      },
+      downloadImage: async () => Buffer.alloc(0),
+      getExcludeJids: () => [cleitonJid1],
+      now: new Date('2026-12-08T15:00:00Z'),
+    });
+    assert.equal(resumoRes.status, 'OK');
+    assert.equal(await db.findMemberByIdentifier(cleitonJid1), null);
   } finally {
     db.close();
   }

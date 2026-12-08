@@ -6,13 +6,6 @@ export const SEED_2026_MIGRATION_ID = 'seed_2026_members_paid_v1';
 
 export const SEED_2026_MEMBERS = [
   {
-    slug: 'CLEITON',
-    fullName: 'Cleiton Jhonatan Hammes',
-    placeholderJid: 'seed-cleiton-jhonatan-hammes@local',
-    matchTokens: ['cleiton'],
-    matchAdminJid: true,
-  },
-  {
     slug: 'TIAGO',
     fullName: 'Tiago José Hammes',
     placeholderJid: 'seed-tiago-jose-hammes@local',
@@ -116,7 +109,7 @@ export async function runSeed2026Once(db, config = {}, logger = console) {
     Number.isFinite(Number(config.expectedAmount)) && Number(config.expectedAmount) > 0
       ? Number(config.expectedAmount)
       : 15;
-  const recipient = String(config.recipientName ?? '').trim() || 'Cleiton Jhonatan Hammes';
+  const recipient = String(config.recipientName ?? '').trim() || 'Titular';
 
   const statements = [];
   const keptMembers = [];

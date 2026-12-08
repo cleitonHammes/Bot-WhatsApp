@@ -18,6 +18,7 @@ import {
   getCurrentMonth,
   withBotHeader,
 } from './database.js';
+import { runPurgeCleitonOnce } from './purge-cleiton.js';
 import { formatMonthLabel, startScheduler } from './scheduler.js';
 import { useTursoAuthState } from './turso-auth.js';
 import { validatePixReceipt } from './validator.js';
@@ -372,17 +373,34 @@ export async function handleGroupMessage({
   const month = getCurrentMonth(config.timezone, now);
   const monthLabel = formatMonthLabel(month);
 
-  // Garante que o membro exista no banco e atualiza pushName se disponível
+  // Garante que o membro exista no banco (sem recriar remetentes isentos/excluídos, ex: ADMIN_EXEMPT)
+  const excludedSet = new Set(getExcludeJids().map(normalizeJid).filter(Boolean));
+  const isExcludedSender =
+    excludedSet.has(sender.jid) ||
+    (sender.lid && excludedSet.has(sender.lid)) ||
+    (sender.mentionJid && excludedSet.has(sender.mentionJid)) ||
+    (config.adminExempt && (await isAdminSender(sender, config.adminJid, db)));
+
   const existing =
     (await db.findMemberByIdentifier(sender.jid)) ??
     (await db.findMemberByIdentifier(sender.lid));
-  const member = await db.upsertMember({
-    jid: existing?.jid ?? sender.jid,
-    lid: sender.lid ?? existing?.lid ?? null,
-    mentionJid: existing?.mention_jid ?? sender.mentionJid,
-    name: existing?.name || sender.name || null,
-    active: 1,
-  });
+
+  const member =
+    isExcludedSender && ['!ajuda', '!pix', '!resumo'].includes(command)
+      ? existing ?? {
+          jid: sender.jid,
+          lid: sender.lid,
+          mention_jid: sender.mentionJid,
+          name: sender.name,
+          credit_balance: 0,
+        }
+      : await db.upsertMember({
+          jid: existing?.jid ?? sender.jid,
+          lid: sender.lid ?? existing?.lid ?? null,
+          mentionJid: existing?.mention_jid ?? sender.mentionJid,
+          name: existing?.name || sender.name || null,
+          active: 1,
+        });
 
   const sendBotText = (text, options, extraPayload = {}) =>
     sendMessage(remoteJid, { text: withBotHeader(text), ...extraPayload }, options);
@@ -836,6 +854,7 @@ async function startBot() {
     authToken: config.tursoAuthToken,
   });
   await runAdjust2026PaymentsOnce(db, config, console);
+  await runPurgeCleitonOnce(db, console);
   const { state, saveCreds } = await useTursoAuthState(db.client);
   const sentMessageIds = new Set();
 
