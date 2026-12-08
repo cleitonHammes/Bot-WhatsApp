@@ -200,6 +200,7 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
       now,
     });
     assert.equal(helpRes.status, 'OK');
+    assert.match(sent.at(-1).payload.text, /^🧽 \*Bob Esponja Agiota\*\n\n/);
     assert.match(sent.at(-1).payload.text, /!ajuda/);
     assert.match(sent.at(-1).payload.text, /!pix/);
     assert.match(sent.at(-1).payload.text, /!status/);
@@ -337,6 +338,7 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
     assert.equal(reminderRes.sent, true);
     assert.deepEqual(reminderRes.mentions, [adminJid]);
     assert.equal(reminderMessages.length, 2);
+    assert.match(reminderMessages[0].payload.text, /^🧽 \*Bob Esponja Agiota\*\n\n/);
     assert.match(reminderMessages[0].payload.text, /Chave Pix na mensagem abaixo — segure para copiar:/);
     assert.doesNotMatch(reminderMessages[0].payload.text, /pix@teste\.com/);
     assert.equal(reminderMessages[1].payload.text, 'pix@teste.com');

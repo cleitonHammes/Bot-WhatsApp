@@ -11,7 +11,13 @@ import makeWASocket, {
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import { runAdjust2026PaymentsOnce } from './adjust-2026-payments.js';
-import { createDatabase, formatBRL, formatPixKey, getCurrentMonth } from './database.js';
+import {
+  createDatabase,
+  formatBRL,
+  formatPixKey,
+  getCurrentMonth,
+  withBotHeader,
+} from './database.js';
 import { formatMonthLabel, startScheduler } from './scheduler.js';
 import { useTursoAuthState } from './turso-auth.js';
 import { validatePixReceipt } from './validator.js';
@@ -310,7 +316,7 @@ export function mapGroupParticipants(participants, excludeJids = []) {
  */
 export function buildHelpMessage() {
   return [
-    '🤖 *Comandos disponíveis — YouTube Família Bot*',
+    '📋 *Comandos disponíveis:*',
     '',
     '• *!ajuda* — Mostra esta lista de comandos.',
     '• *!pix* — Envia apenas a chave Pix limpa para copiar direto.',
@@ -377,19 +383,18 @@ export async function handleGroupMessage({
     active: 1,
   });
 
+  const sendBotText = (text, options, extraPayload = {}) =>
+    sendMessage(remoteJid, { text: withBotHeader(text), ...extraPayload }, options);
+
   if (command === '!ajuda') {
-    await sendMessage(remoteJid, { text: buildHelpMessage() }, { quoted: msg });
+    await sendBotText(buildHelpMessage(), { quoted: msg });
     return { handled: true, command, status: 'OK' };
   }
 
   if (command === '!pix') {
     const cleanPixKey = formatPixKey(config.pixKey || process.env.PIX_KEY);
     if (!cleanPixKey) {
-      await sendMessage(
-        remoteJid,
-        { text: '⚠️ Chave Pix não configurada no momento.' },
-        { quoted: msg },
-      );
+      await sendBotText('⚠️ Chave Pix não configurada no momento.', { quoted: msg });
       return { handled: true, command, status: 'MISSING_PIX_KEY' };
     }
 
@@ -412,7 +417,7 @@ export async function handleGroupMessage({
         .filter(Boolean)
         .join('\n');
 
-      await sendMessage(remoteJid, { text: reply }, { quoted: msg });
+      await sendBotText(reply, { quoted: msg });
       return { handled: true, command, status: 'PAID' };
     }
 
@@ -433,7 +438,7 @@ export async function handleGroupMessage({
       .filter((line) => line !== null)
       .join('\n');
 
-    await sendMessage(remoteJid, { text: reply }, { quoted: msg });
+    await sendBotText(reply, { quoted: msg });
     if (cleanPixKey) {
       await sendMessage(remoteJid, { text: cleanPixKey });
     }
@@ -443,11 +448,7 @@ export async function handleGroupMessage({
   if (command === '!mes') {
     const parsed = parseMonthYearArgument(args, config.timezone, now);
     if (!parsed) {
-      await sendMessage(
-        remoteJid,
-        { text: 'Mês inválido. Use: !mes agosto ou !mes 08' },
-        { quoted: msg },
-      );
+      await sendBotText('Mês inválido. Use: !mes agosto ou !mes 08', { quoted: msg });
       return { handled: true, command, status: 'INVALID_MONTH' };
     }
 
@@ -455,22 +456,18 @@ export async function handleGroupMessage({
     if (payment) {
       const paidDate = payment.payment_date || payment.created_at;
       const formattedValue = Number(payment.amount).toFixed(2).replace('.', ',');
-      await sendMessage(
-        remoteJid,
-        { text: `✅ ${parsed.label}: Pago em ${paidDate} (Valor: R$ ${formattedValue}).` },
+      await sendBotText(
+        `✅ ${parsed.label}: Pago em ${paidDate} (Valor: R$ ${formattedValue}).`,
         { quoted: msg },
       );
       return { handled: true, command, status: 'PAID', monthYear: parsed.monthYear };
     }
 
     const cleanPixKey = formatPixKey(config.pixKey);
-    await sendMessage(
-      remoteJid,
-      {
-        text: cleanPixKey
-          ? `❌ ${parsed.label}: Pendente.\nChave Pix na mensagem abaixo — segure para copiar:`
-          : `❌ ${parsed.label}: Pendente.`,
-      },
+    await sendBotText(
+      cleanPixKey
+        ? `❌ ${parsed.label}: Pendente.\nChave Pix na mensagem abaixo — segure para copiar:`
+        : `❌ ${parsed.label}: Pendente.`,
       { quoted: msg },
     );
     if (cleanPixKey) {
@@ -482,11 +479,8 @@ export async function handleGroupMessage({
   if (command === '!pagar') {
     const imageRef = resolveReceiptImageMessage(msg, content);
     if (!imageRef) {
-      await sendMessage(
-        remoteJid,
-        {
-          text: '📸 Envie a *foto do comprovante Pix* usando *!pagar* na legenda (ou responda a foto do comprovante com *!pagar*).',
-        },
+      await sendBotText(
+        '📸 Envie a *foto do comprovante Pix* usando *!pagar* na legenda (ou responda a foto do comprovante com *!pagar*).',
         { quoted: msg },
       );
       return { handled: true, command, status: 'MISSING_IMAGE' };
@@ -497,9 +491,8 @@ export async function handleGroupMessage({
       imageBuffer = await downloadImage(imageRef.downloadTarget);
     } catch (err) {
       logger.error('[!pagar] Erro ao baixar imagem do comprovante:', err);
-      await sendMessage(
-        remoteJid,
-        { text: '❌ Não consegui baixar a imagem do comprovante. Tente enviar novamente.' },
+      await sendBotText(
+        '❌ Não consegui baixar a imagem do comprovante. Tente enviar novamente.',
         { quoted: msg },
       );
       return { handled: true, command, status: 'DOWNLOAD_ERROR' };
@@ -538,20 +531,15 @@ export async function handleGroupMessage({
     }
 
     if (lastGeminiError) {
-      await sendMessage(
-        remoteJid,
-        { text: '⚠️ Limite temporário da IA atingido. Aguarde 30 segundos e envie novamente.' },
+      await sendBotText(
+        '⚠️ Limite temporário da IA atingido. Aguarde 30 segundos e envie novamente.',
         { quoted: msg },
       );
       return { handled: true, command, status: 'GEMINI_ERROR' };
     }
 
     if (!validation.valid) {
-      await sendMessage(
-        remoteJid,
-        { text: `❌ *Comprovante recusado:* ${validation.reason}` },
-        { quoted: msg },
-      );
+      await sendBotText(`❌ *Comprovante recusado:* ${validation.reason}`, { quoted: msg });
       return { handled: true, command, status: validation.code };
     }
 
@@ -568,7 +556,7 @@ export async function handleGroupMessage({
       });
     } catch (err) {
       if (err?.code === 'DUPLICATE_TRANSACTION' || err?.code === 'ALREADY_PAID') {
-        await sendMessage(remoteJid, { text: `❌ ${err.message}` }, { quoted: msg });
+        await sendBotText(`❌ ${err.message}`, { quoted: msg });
         return { handled: true, command, status: err.code };
       }
       throw err;
@@ -621,16 +609,15 @@ export async function handleGroupMessage({
         .join('\n');
     }
 
-    await sendMessage(remoteJid, { text: replyText }, { quoted: msg });
+    await sendBotText(replyText, { quoted: msg });
 
     return { handled: true, command, status: 'RECORDED', settlement };
   }
 
   if (command === '!resumo') {
     if (!(await isAdminSender(sender, config.adminJid, db))) {
-      await sendMessage(
-        remoteJid,
-        { text: '🔒 Apenas o administrador do grupo pode usar o comando *!resumo*.' },
+      await sendBotText(
+        '🔒 Apenas o administrador do grupo pode usar o comando *!resumo*.',
         { quoted: msg },
       );
       return { handled: true, command, status: 'FORBIDDEN' };
@@ -646,9 +633,8 @@ export async function handleGroupMessage({
 
     const summary = await db.getMonthlySummary(month, { excludeJids: getExcludeJids() });
     if (summary.length === 0) {
-      await sendMessage(
-        remoteJid,
-        { text: `📊 *Resumo — ${monthLabel}*\n\nNenhum membro cadastrado ainda.` },
+      await sendBotText(
+        `📊 *Resumo — ${monthLabel}*\n\nNenhum membro cadastrado ainda.`,
         { quoted: msg },
       );
       return { handled: true, command, status: 'EMPTY' };
@@ -682,7 +668,7 @@ export async function handleGroupMessage({
       }
     }
 
-    await sendMessage(remoteJid, { text: lines.join('\n'), mentions }, { quoted: msg });
+    await sendBotText(lines.join('\n'), { quoted: msg }, { mentions });
     return { handled: true, command, status: 'OK' };
   }
 

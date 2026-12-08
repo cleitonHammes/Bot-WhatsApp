@@ -74,6 +74,17 @@ export function formatBRL(amount) {
   });
 }
 
+export const BOT_NAME = 'Bob Esponja Agiota';
+
+/**
+ * Adiciona o cabeçalho padrão com o nome do bot no início da mensagem.
+ * @param {string} text
+ * @returns {string}
+ */
+export function withBotHeader(text) {
+  return `🧽 *${BOT_NAME}*\n\n${text}`;
+}
+
 /**
  * Retorna a chave Pix limpa, sem parênteses externos ou espaços extras.
  * @param {string} pixKey
