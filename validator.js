@@ -144,14 +144,14 @@ export function recipientMatches(extractedRecipient, expectedRecipient) {
  * @param {string} [mimeType='image/jpeg']
  * @param {object} options
  * @param {string} [options.apiKey]
- * @param {string} [options.model='gemini-2.5-flash']
+ * @param {string} [options.model='gemini-3.5-flash-lite']
  * @param {GoogleGenAI} [options.aiClient]
  * @returns {Promise<{ valor: number | null, data: string | null, destinatario: string | null, id_transacao: string | null }>}
  */
 export async function extractPixReceipt(
   imageBuffer,
   mimeType = 'image/jpeg',
-  { apiKey = process.env.GEMINI_API_KEY, model = process.env.GEMINI_MODEL || 'gemini-2.5-flash', aiClient } = {},
+  { apiKey = process.env.GEMINI_API_KEY, model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', aiClient } = {},
 ) {
   if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
     throw new Error('Imagem do comprovante vazia ou inválida.');

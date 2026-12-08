@@ -30,7 +30,7 @@ export function loadConfig(env = process.env) {
     groupJid: (env.GROUP_JID ?? '').trim(),
     adminJid: adminJidRaw ? normalizeJid(adminJidRaw) : '',
     geminiApiKey: (env.GEMINI_API_KEY ?? '').trim(),
-    geminiModel: (env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim(),
+    geminiModel: (env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
     pairingPhone: String(env.PAIRING_PHONE ?? '').replace(/\D/g, ''),
     dueDay: Number.parseInt(env.DUE_DAY ?? '10', 10),
     dueHour: Number.parseInt(env.DUE_HOUR ?? '9', 10),
