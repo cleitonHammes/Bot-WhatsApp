@@ -10,8 +10,8 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
+import { runAdjust2026PaymentsOnce } from './adjust-2026-payments.js';
 import { createDatabase, formatBRL, formatPixKey, getCurrentMonth } from './database.js';
-import { runFix2026Once } from './fix-2026.js';
 import { formatMonthLabel, startScheduler } from './scheduler.js';
 import { useTursoAuthState } from './turso-auth.js';
 import { validatePixReceipt } from './validator.js';
@@ -846,7 +846,7 @@ async function startBot() {
     url: config.tursoUrl,
     authToken: config.tursoAuthToken,
   });
-  await runFix2026Once(db, config, console);
+  await runAdjust2026PaymentsOnce(db, config, console);
   const { state, saveCreds } = await useTursoAuthState(db.client);
   const sentMessageIds = new Set();
 

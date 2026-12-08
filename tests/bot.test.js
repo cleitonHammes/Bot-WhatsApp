@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
+import { runAdjust2026PaymentsOnce } from '../adjust-2026-payments.js';
 import { createDatabase } from '../database.js';
 import { runFix2026Once } from '../fix-2026.js';
 import { handleGroupMessage, loadConfig, startHealthServer } from '../index.js';
@@ -824,6 +825,80 @@ test('runFix2026Once: remove 2026-12 de todos, exclui Cleiton, roda 1x e preserv
     const fix2 = await runFix2026Once(db, { adminJid: cleitonJid }, silentLogger);
     assert.equal(fix2.applied, false);
     assert.equal(fix2.reason, 'ALREADY_APPLIED');
+  } finally {
+    db.close();
+  }
+});
+
+test('runAdjust2026PaymentsOnce: Gabriel (jan-out pagos, nov-dez pendentes) e Tiago (jan-nov pagos, dez pendente)', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    const auth = await useTursoAuthState(db.client);
+    const originalPubKey = Buffer.from(auth.state.creds.noiseKey.public);
+    await auth.saveCreds();
+
+    const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+    const gabrielJid = '5541999990003@s.whatsapp.net';
+    const tiagoJid = '5541999990002@s.whatsapp.net';
+
+    // Simula estado anterior onde ambos tinham nov/dez marcados como pagos
+    await db.upsertMember({ jid: gabrielJid, name: 'Gabriel Anhaia Drabecki' });
+    await db.upsertMember({ jid: tiagoJid, name: 'Tiago José Hammes' });
+    await db.recordPayment({
+      memberJid: gabrielJid,
+      monthYear: '2026-11',
+      amount: 15,
+      recipient: 'Cleiton',
+      transactionId: 'EOLDGAB11',
+    });
+    await db.recordPayment({
+      memberJid: gabrielJid,
+      monthYear: '2026-12',
+      amount: 15,
+      recipient: 'Cleiton',
+      transactionId: 'EOLDGAB12',
+    });
+    await db.recordPayment({
+      memberJid: tiagoJid,
+      monthYear: '2026-12',
+      amount: 15,
+      recipient: 'Cleiton',
+      transactionId: 'EOLDTIA12',
+    });
+
+    const first = await runAdjust2026PaymentsOnce(
+      db,
+      { expectedAmount: 15, recipientName: 'Cleiton Jhonatan Hammes' },
+      silentLogger,
+    );
+    assert.equal(first.applied, true);
+
+    // Gabriel: 2026-01 a 2026-10 PAGOS; 2026-11 e 2026-12 PENDENTES
+    const gabrielPaid = await db.getPaidMonthsForMember(gabrielJid);
+    assert.deepEqual(gabrielPaid, [
+      '2026-01', '2026-02', '2026-03', '2026-04', '2026-05',
+      '2026-06', '2026-07', '2026-08', '2026-09', '2026-10',
+    ]);
+    assert.equal((await db.getMemberStatus(gabrielJid, '2026-11')).paid, false);
+    assert.equal((await db.getMemberStatus(gabrielJid, '2026-12')).paid, false);
+
+    // Tiago: 2026-01 a 2026-11 PAGOS; 2026-12 PENDENTE
+    const tiagoPaid = await db.getPaidMonthsForMember(tiagoJid);
+    assert.deepEqual(tiagoPaid, [
+      '2026-01', '2026-02', '2026-03', '2026-04', '2026-05',
+      '2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11',
+    ]);
+    assert.equal((await db.getMemberStatus(tiagoJid, '2026-11')).paid, true);
+    assert.equal((await db.getMemberStatus(tiagoJid, '2026-12')).paid, false);
+
+    // baileys_auth intacta
+    const authAfter = await useTursoAuthState(db.client);
+    assert.deepEqual(Buffer.from(authAfter.state.creds.noiseKey.public), originalPubKey);
+
+    // Segunda execução bloqueada pela trava
+    const second = await runAdjust2026PaymentsOnce(db, { expectedAmount: 15 }, silentLogger);
+    assert.equal(second.applied, false);
+    assert.equal(second.reason, 'ALREADY_APPLIED');
   } finally {
     db.close();
   }
