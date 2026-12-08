@@ -218,6 +218,8 @@ export async function validatePixReceipt({
   imageBuffer,
   mimeType = 'image/jpeg',
   expectedAmount,
+  creditBalance = 0,
+  allowPartialCredit = true,
   recipientName,
   db,
   apiKey,
@@ -245,15 +247,30 @@ export async function validatePixReceipt({
   }
 
   const paidCents = Math.round(receipt.valor * 100);
-  const expectedCents = Math.round(Number(expectedAmount) * 100);
-
-  if (paidCents < expectedCents) {
+  if (paidCents <= 0) {
     return {
       valid: false,
       code: 'INSUFFICIENT_AMOUNT',
-      reason: `Valor do comprovante (${formatBRL(receipt.valor)}) é menor que a cota esperada (${formatBRL(expectedAmount)}).`,
+      reason: `Valor do comprovante (${formatBRL(receipt.valor)}) precisa ser maior que zero.`,
       receipt,
     };
+  }
+
+  if (!allowPartialCredit) {
+    const creditCents = Math.max(0, Math.round(Number(creditBalance ?? 0) * 100));
+    const expectedCents = Math.round(Number(expectedAmount) * 100);
+
+    if (paidCents + creditCents < expectedCents) {
+      return {
+        valid: false,
+        code: 'INSUFFICIENT_AMOUNT',
+        reason:
+          creditCents > 0
+            ? `Valor do comprovante (${formatBRL(receipt.valor)}) + crédito acumulado (${formatBRL(creditCents / 100)}) é menor que a cota esperada (${formatBRL(expectedAmount)}).`
+            : `Valor do comprovante (${formatBRL(receipt.valor)}) é menor que a cota esperada (${formatBRL(expectedAmount)}).`,
+        receipt,
+      };
+    }
   }
 
   if (!recipientMatches(receipt.destinatario, recipientName)) {

@@ -19,6 +19,38 @@ export function getCurrentMonth(timezone = 'America/Sao_Paulo', date = new Date(
 }
 
 /**
+ * Avança (ou retrocede) meses a partir de uma string YYYY-MM.
+ * @param {string} monthYear
+ * @param {number} [delta=1]
+ * @returns {string}
+ */
+export function addMonths(monthYear, delta = 1) {
+  const match = String(monthYear ?? '').match(/^(\d{4})-(\d{2})$/);
+  if (!match) {
+    throw new Error(`Formato de mês inválido (esperado YYYY-MM): ${monthYear}`);
+  }
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const totalMonths = year * 12 + (month - 1) + delta;
+  const nextYear = Math.floor(totalMonths / 12);
+  const nextMonth = (((totalMonths % 12) + 12) % 12) + 1;
+  return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}`;
+}
+
+function extractMonthYear(dateText) {
+  const match = String(dateText ?? '').match(/^(\d{4}-\d{2})/);
+  return match ? match[1] : null;
+}
+
+function toCents(amount) {
+  return Math.round(Number(amount ?? 0) * 100);
+}
+
+function fromCents(cents) {
+  return Number((cents / 100).toFixed(2));
+}
+
+/**
  * Normaliza o ID de transação Pix para evitar duplicatas por espaços ou caixa diferente.
  * @param {string} transactionId
  * @returns {string}
@@ -108,6 +140,7 @@ export async function createDatabase(options = {}) {
       mention_jid TEXT NOT NULL,
       name TEXT,
       active INTEGER NOT NULL DEFAULT 1,
+      credit_balance REAL NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     )
@@ -128,6 +161,28 @@ export async function createDatabase(options = {}) {
     )
   `);
 
+  await client.execute(`
+    CREATE TABLE IF NOT EXISTS transactions (
+      transaction_id TEXT PRIMARY KEY,
+      member_jid TEXT NOT NULL,
+      amount REAL NOT NULL,
+      payment_date TEXT,
+      recipient TEXT NOT NULL,
+      credit_before REAL NOT NULL DEFAULT 0,
+      credit_after REAL NOT NULL DEFAULT 0,
+      settled_months TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (member_jid) REFERENCES members(jid) ON DELETE CASCADE
+    )
+  `);
+
+  // Migração automática caso a tabela members ainda não possua credit_balance
+  const memberColumnsRes = await client.execute('PRAGMA table_info(members)');
+  const memberColumns = mapRows(memberColumnsRes);
+  if (!memberColumns.some((col) => col.name === 'credit_balance')) {
+    await client.execute('ALTER TABLE members ADD COLUMN credit_balance REAL NOT NULL DEFAULT 0');
+  }
+
   // Migração automática caso exista uma tabela anterior com a coluna "month"
   const paymentColumnsRes = await client.execute('PRAGMA table_info(payments)');
   const paymentColumns = mapRows(paymentColumnsRes);
@@ -142,6 +197,9 @@ export async function createDatabase(options = {}) {
     'CREATE INDEX IF NOT EXISTS idx_payments_month_year ON payments(month_year)',
   );
   await client.execute('CREATE INDEX IF NOT EXISTS idx_members_lid ON members(lid)');
+  await client.execute(
+    'CREATE INDEX IF NOT EXISTS idx_transactions_member ON transactions(member_jid)',
+  );
 
   async function findByJid(jid, executor = client) {
     const res = await executor.execute({
@@ -274,6 +332,11 @@ export async function createDatabase(options = {}) {
     return mapFirstRow(res);
   }
 
+  async function getMemberCreditBalance(identifier) {
+    const member = await findMemberByIdentifier(identifier);
+    return Number(member?.credit_balance ?? 0);
+  }
+
   async function getPaymentByMemberAndMonthYear(memberJid, monthYear) {
     const res = await client.execute({
       sql: 'SELECT * FROM payments WHERE member_jid = ? AND month_year = ? LIMIT 1',
@@ -282,27 +345,45 @@ export async function createDatabase(options = {}) {
     return mapFirstRow(res);
   }
 
+  async function getPaidMonthsForMember(memberJid) {
+    const res = await client.execute({
+      sql: 'SELECT month_year FROM payments WHERE member_jid = ? ORDER BY month_year ASC',
+      args: [memberJid],
+    });
+    return mapRows(res).map((row) => String(row.month_year));
+  }
+
   async function getMemberStatus(identifier, monthYear) {
     const member = await findMemberByIdentifier(identifier);
     if (!member) {
-      return { member: null, paid: false, payment: null };
+      return { member: null, paid: false, payment: null, creditBalance: 0 };
     }
     const payment = await getPaymentByMemberAndMonthYear(member.jid, monthYear);
     return {
       member,
       paid: Boolean(payment),
       payment,
+      creditBalance: Number(member.credit_balance ?? 0),
     };
   }
 
   async function hasTransactionId(transactionId) {
     const normalized = normalizeTransactionId(transactionId);
     if (!normalized) return false;
-    const res = await client.execute({
+
+    const txRes = await client.execute({
+      sql: 'SELECT 1 AS found FROM transactions WHERE transaction_id = ? LIMIT 1',
+      args: [normalized],
+    });
+    if (txRes.rows.length > 0) {
+      return true;
+    }
+
+    const payRes = await client.execute({
       sql: 'SELECT 1 AS found FROM payments WHERE transaction_id = ? LIMIT 1',
       args: [normalized],
     });
-    return res.rows.length > 0;
+    return payRes.rows.length > 0;
   }
 
   async function recordPayment({
@@ -371,6 +452,183 @@ export async function createDatabase(options = {}) {
     }
   }
 
+  /**
+   * Registra um pagamento com liquidação em cascata (FIFO) e saldo de crédito acumulado.
+   * Quita meses pendentes do mais antigo para o mais recente (atrasados, atual e futuros)
+   * e guarda eventual troco em `members.credit_balance`.
+   */
+  async function recordCascadingPayment({
+    memberJid,
+    currentMonth,
+    monthlyFee,
+    amount,
+    paymentDate = null,
+    recipient,
+    transactionId,
+    startMonth = null,
+  }) {
+    const normalizedTx = normalizeTransactionId(transactionId);
+    if (!normalizedTx) {
+      throw new Error('id_transacao inválido.');
+    }
+
+    const monthlyFeeCents = toCents(monthlyFee);
+    if (!Number.isFinite(monthlyFeeCents) || monthlyFeeCents <= 0) {
+      throw new Error('Valor da mensalidade (EXPECTED_AMOUNT) inválido.');
+    }
+
+    const paidCents = toCents(amount);
+    if (!Number.isFinite(paidCents) || paidCents <= 0) {
+      throw new Error('Valor do pagamento inválido.');
+    }
+
+    const member = await findMemberByIdentifier(memberJid);
+    if (!member) {
+      throw new Error(`Membro não encontrado para o JID: ${memberJid}`);
+    }
+
+    if (await hasTransactionId(normalizedTx)) {
+      const dupErr = new Error('Comprovante já utilizado anteriormente (id_transacao duplicado).');
+      dupErr.code = 'DUPLICATE_TRANSACTION';
+      throw dupErr;
+    }
+
+    const paidMonths = await getPaidMonthsForMember(member.jid);
+    const paidMonthsSet = new Set(paidMonths);
+
+    const candidateStarts = [currentMonth];
+    const memberCreatedMonth = extractMonthYear(member.created_at);
+    if (memberCreatedMonth) candidateStarts.push(memberCreatedMonth);
+    if (paidMonths.length > 0) candidateStarts.push(paidMonths[0]);
+    if (startMonth) candidateStarts.push(startMonth);
+
+    const oldestMonth = candidateStarts.sort()[0];
+
+    const creditBeforeCents = Math.max(0, toCents(member.credit_balance ?? 0));
+    let availableCents = paidCents + creditBeforeCents;
+
+    const settledMonths = [];
+    let cursorMonth = oldestMonth;
+
+    while (availableCents >= monthlyFeeCents) {
+      while (paidMonthsSet.has(cursorMonth)) {
+        cursorMonth = addMonths(cursorMonth, 1);
+      }
+
+      const txForRow =
+        settledMonths.length === 0 ? normalizedTx : `${normalizedTx}#${cursorMonth}`;
+
+      settledMonths.push({
+        month_year: cursorMonth,
+        amount: fromCents(monthlyFeeCents),
+        transaction_id: txForRow,
+      });
+
+      paidMonthsSet.add(cursorMonth);
+      availableCents -= monthlyFeeCents;
+      cursorMonth = addMonths(cursorMonth, 1);
+    }
+
+    // Descobre o próximo mês pendente (útil para feedback quando ainda falta valor)
+    let nextPendingMonth = cursorMonth;
+    while (paidMonthsSet.has(nextPendingMonth)) {
+      nextPendingMonth = addMonths(nextPendingMonth, 1);
+    }
+
+    const creditBefore = fromCents(creditBeforeCents);
+    const creditAfter = fromCents(availableCents);
+    const paidDateStr = paymentDate ? String(paymentDate) : null;
+    const recipientStr = String(recipient);
+
+    const statements = [
+      {
+        sql: `
+          INSERT INTO transactions (
+            transaction_id,
+            member_jid,
+            amount,
+            payment_date,
+            recipient,
+            credit_before,
+            credit_after,
+            settled_months
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        args: [
+          normalizedTx,
+          member.jid,
+          fromCents(paidCents),
+          paidDateStr,
+          recipientStr,
+          creditBefore,
+          creditAfter,
+          JSON.stringify(settledMonths.map((item) => item.month_year)),
+        ],
+      },
+    ];
+
+    for (const item of settledMonths) {
+      statements.push({
+        sql: `
+          INSERT INTO payments (member_jid, month_year, amount, payment_date, recipient, transaction_id)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `,
+        args: [
+          member.jid,
+          item.month_year,
+          item.amount,
+          paidDateStr,
+          recipientStr,
+          item.transaction_id,
+        ],
+      });
+    }
+
+    statements.push({
+      sql: `
+        UPDATE members
+        SET credit_balance = ?, updated_at = datetime('now')
+        WHERE jid = ?
+      `,
+      args: [creditAfter, member.jid],
+    });
+
+    try {
+      await client.batch(statements, 'write');
+    } catch (err) {
+      const errMessage = String(err?.message ?? '');
+      const isUniqueConstraint =
+        err?.code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+        err?.code === 'SQLITE_CONSTRAINT' ||
+        /UNIQUE constraint failed/i.test(errMessage);
+
+      if (isUniqueConstraint) {
+        if (errMessage.includes('transaction_id')) {
+          const dupErr = new Error('Comprovante já utilizado anteriormente (id_transacao duplicado).');
+          dupErr.code = 'DUPLICATE_TRANSACTION';
+          throw dupErr;
+        }
+        const monthErr = new Error('Pagamento deste mês já registrado para este membro.');
+        monthErr.code = 'ALREADY_PAID';
+        throw monthErr;
+      }
+      throw err;
+    }
+
+    return {
+      member_jid: member.jid,
+      transaction_id: normalizedTx,
+      amount_paid: fromCents(paidCents),
+      credit_before: creditBefore,
+      available_total: fromCents(paidCents + creditBeforeCents),
+      settled_months: settledMonths,
+      credit_balance: creditAfter,
+      next_pending_month: nextPendingMonth,
+      amount_needed_for_next: fromCents(Math.max(0, monthlyFeeCents - availableCents)),
+    };
+  }
+
   async function getMonthlySummary(monthYear, { excludeJids = [] } = {}) {
     const excluded = new Set(excludeJids.filter(Boolean));
     const res = await client.execute({
@@ -380,6 +638,7 @@ export async function createDatabase(options = {}) {
           m.lid,
           m.mention_jid,
           m.name,
+          m.credit_balance,
           p.id AS payment_id,
           p.amount AS paid_amount,
           p.payment_date AS payment_date,
@@ -403,6 +662,7 @@ export async function createDatabase(options = {}) {
         lid: row.lid,
         mention_jid: row.mention_jid,
         name: row.name,
+        credit_balance: Number(row.credit_balance ?? 0),
         paid: Boolean(row.payment_id),
         payment: row.payment_id
           ? {
@@ -427,10 +687,13 @@ export async function createDatabase(options = {}) {
     upsertMember,
     syncMembers,
     findMemberByIdentifier,
+    getMemberCreditBalance,
     getPaymentByMemberAndMonthYear,
+    getPaidMonthsForMember,
     getMemberStatus,
     hasTransactionId,
     recordPayment,
+    recordCascadingPayment,
     getMonthlySummary,
     getPendingMembers,
     close: () => {

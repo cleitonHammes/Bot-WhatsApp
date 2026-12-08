@@ -298,3 +298,205 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
     db.close();
   }
 });
+
+test('pagamento em cascata FIFO + credit_balance (cenário R$ 15/mês, paga R$ 50 e depois R$ 10)', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    const groupJid = '120363012345678901@g.us';
+    const adminJid = '5511999990000@s.whatsapp.net';
+    const memberJid = '5511999990001@s.whatsapp.net';
+    const otherJid = '5511999990002@s.whatsapp.net';
+
+    await db.upsertMember({ jid: memberJid, name: 'Carlos' });
+    await db.upsertMember({ jid: otherJid, name: 'Ana' });
+    // Simula membro cadastrado no mês passado (2026-11), devendo 2026-11 e 2026-12
+    await db.client.execute({
+      sql: "UPDATE members SET created_at = '2026-11-05 10:00:00' WHERE jid = ?",
+      args: [memberJid],
+    });
+
+    const config = loadConfig({
+      PIX_KEY: 'pix@teste.com',
+      EXPECTED_AMOUNT: '15.00',
+      RECIPIENT_NAME: 'Joao da Silva',
+      GROUP_JID: groupJid,
+      ADMIN_JID: adminJid,
+      TURSO_URL: ':memory:',
+    });
+
+    const sent = [];
+    const sendMessage = async (jid, payload, options) => {
+      sent.push({ jid, payload, options });
+      return { key: { id: `sent-${sent.length}` } };
+    };
+    const now = new Date('2026-12-08T15:00:00Z');
+
+    // 1) Carlos deve 2026-11 + 2026-12 e paga R$ 50,00
+    const pay50 = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'p50' },
+        pushName: 'Carlos',
+        message: { imageMessage: { caption: '!pagar', mimetype: 'image/jpeg' } },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.from('img-50'),
+      validateReceipt: async () => ({
+        valid: true,
+        code: 'OK',
+        reason: null,
+        receipt: {
+          valor: 50,
+          data: '2026-12-08',
+          destinatario: 'Joao da Silva',
+          id_transacao: 'E500000001',
+        },
+      }),
+      now,
+    });
+
+    assert.equal(pay50.status, 'RECORDED');
+    assert.deepEqual(
+      pay50.settlement.settled_months.map((m) => m.month_year),
+      ['2026-11', '2026-12', '2027-01'],
+    );
+    assert.equal(pay50.settlement.credit_balance, 5);
+    assert.equal(await db.getMemberCreditBalance(memberJid), 5);
+    assert.equal(await db.hasTransactionId('E500000001'), true);
+
+    const pay50Reply = sent.at(-1).payload.text;
+    assert.match(pay50Reply, /novembro\/2026/i);
+    assert.match(pay50Reply, /dezembro\/2026/i);
+    assert.match(pay50Reply, /janeiro\/2027/i);
+    assert.match(pay50Reply, /5,00/);
+
+    // 2) !resumo exibe crédito acumulado apenas para quem tem saldo > 0
+    await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: adminJid, id: 'r1' },
+        pushName: 'Admin',
+        message: { conversation: '!resumo' },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.alloc(0),
+      now,
+    });
+    const resumoText = sent.at(-1).payload.text;
+    assert.match(resumoText, /Carlos.*Crédito: R\$\s?5,00/);
+    assert.doesNotMatch(resumoText, /Ana.*Crédito/);
+
+    // 3) Reenvio do mesmo comprovante é bloqueado
+    const dupRes = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'p50-dup' },
+        pushName: 'Carlos',
+        message: { imageMessage: { caption: '!pagar', mimetype: 'image/jpeg' } },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.from('img-50'),
+      validateReceipt: async () => ({
+        valid: true,
+        code: 'OK',
+        reason: null,
+        receipt: {
+          valor: 50,
+          data: '2026-12-08',
+          destinatario: 'Joao da Silva',
+          id_transacao: 'E500000001',
+        },
+      }),
+      now,
+    });
+    assert.equal(dupRes.status, 'DUPLICATE_TRANSACTION');
+
+    // 4) Próximo pagamento: Carlos paga apenas R$ 10,00 (usa os R$ 5,00 de crédito e quita 2027-02)
+    const pay10 = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'p10' },
+        pushName: 'Carlos',
+        message: { imageMessage: { caption: '!pagar', mimetype: 'image/jpeg' } },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage,
+      downloadImage: async () => Buffer.from('img-10'),
+      validateReceipt: async () => ({
+        valid: true,
+        code: 'OK',
+        reason: null,
+        receipt: {
+          valor: 10,
+          data: '2027-02-05',
+          destinatario: 'Joao da Silva',
+          id_transacao: 'E100000002',
+        },
+      }),
+      now: new Date('2027-02-05T15:00:00Z'),
+    });
+
+    assert.equal(pay10.status, 'RECORDED');
+    assert.deepEqual(
+      pay10.settlement.settled_months.map((m) => m.month_year),
+      ['2027-02'],
+    );
+    assert.equal(pay10.settlement.credit_before, 5);
+    assert.equal(pay10.settlement.credit_balance, 0);
+    assert.equal(await db.getMemberCreditBalance(memberJid), 0);
+
+    const pay10Reply = sent.at(-1).payload.text;
+    assert.match(pay10Reply, /fevereiro\/2027/i);
+    assert.match(pay10Reply, /Crédito anterior utilizado: R\$\s?5,00/);
+    assert.doesNotMatch(pay10Reply, /Saldo de crédito restante/);
+  } finally {
+    db.close();
+  }
+});
+
+test('pagamento parcial menor que a mensalidade acumula crédito e completa no próximo Pix', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    const memberJid = '5511999990009@s.whatsapp.net';
+    await db.upsertMember({ jid: memberJid, name: 'Lucas' });
+
+    const partial = await db.recordCascadingPayment({
+      memberJid,
+      currentMonth: '2026-12',
+      monthlyFee: 15,
+      amount: 6,
+      paymentDate: '2026-12-08',
+      recipient: 'Joao da Silva',
+      transactionId: 'EPARTIAL01',
+    });
+    assert.equal(partial.settled_months.length, 0);
+    assert.equal(partial.credit_balance, 6);
+    assert.equal(partial.amount_needed_for_next, 9);
+    assert.equal(await db.hasTransactionId('EPARTIAL01'), true);
+
+    const completion = await db.recordCascadingPayment({
+      memberJid,
+      currentMonth: '2026-12',
+      monthlyFee: 15,
+      amount: 9,
+      paymentDate: '2026-12-09',
+      recipient: 'Joao da Silva',
+      transactionId: 'EPARTIAL02',
+    });
+    assert.deepEqual(
+      completion.settled_months.map((m) => m.month_year),
+      ['2026-12'],
+    );
+    assert.equal(completion.credit_balance, 0);
+  } finally {
+    db.close();
+  }
+});
+

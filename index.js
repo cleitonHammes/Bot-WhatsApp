@@ -379,6 +379,7 @@ export async function handleGroupMessage({
 
   if (command === '!status') {
     const status = await db.getMemberStatus(member.jid, month);
+    const creditBalance = Number(status.creditBalance ?? 0);
 
     if (status.paid) {
       const reply = [
@@ -386,6 +387,7 @@ export async function handleGroupMessage({
         `💰 Valor confirmado: ${formatBRL(status.payment.amount)}`,
         status.payment.payment_date ? `📅 Data: ${status.payment.payment_date}` : null,
         `🧾 ID: \`${status.payment.transaction_id}\``,
+        creditBalance > 0 ? `💳 Crédito acumulado: ${formatBRL(creditBalance)}` : null,
       ]
         .filter(Boolean)
         .join('\n');
@@ -394,15 +396,20 @@ export async function handleGroupMessage({
       return { handled: true, command, status: 'PAID' };
     }
 
+    const remainingToPay = Math.max(0, Number(config.expectedAmount) - creditBalance);
     const reply = [
       `⏳ *Status de ${monthLabel}: PENDENTE*`,
       '',
       `💰 *Valor da cota:* ${formatBRL(config.expectedAmount)}`,
+      creditBalance > 0 ? `💳 *Crédito acumulado:* ${formatBRL(creditBalance)}` : null,
+      creditBalance > 0 ? `💵 *Valor restante para quitar:* ${formatBRL(remainingToPay)}` : null,
       `🔑 *Chave Pix:* ${config.pixKey}`,
       `👤 *Favorecido:* ${config.recipientName}`,
       '',
       'Após transferir, envie a foto do comprovante aqui com a legenda *!pagar*.',
-    ].join('\n');
+    ]
+      .filter((line) => line !== null)
+      .join('\n');
 
     await sendMessage(remoteJid, { text: reply }, { quoted: msg });
     return { handled: true, command, status: 'PENDING' };
@@ -440,18 +447,6 @@ export async function handleGroupMessage({
   }
 
   if (command === '!pagar') {
-    const currentStatus = await db.getMemberStatus(member.jid, month);
-    if (currentStatus.paid) {
-      await sendMessage(
-        remoteJid,
-        {
-          text: `✅ Seu pagamento de *${monthLabel}* já consta como *PAGO* (ID \`${currentStatus.payment.transaction_id}\`).`,
-        },
-        { quoted: msg },
-      );
-      return { handled: true, command, status: 'ALREADY_PAID' };
-    }
-
     const imageRef = resolveReceiptImageMessage(msg, content);
     if (!imageRef) {
       await sendMessage(
@@ -483,6 +478,7 @@ export async function handleGroupMessage({
         imageBuffer,
         mimeType: imageRef.mimeType,
         expectedAmount: config.expectedAmount,
+        creditBalance: Number(member.credit_balance ?? 0),
         recipientName: config.recipientName,
         db,
         apiKey: config.geminiApiKey,
@@ -507,10 +503,12 @@ export async function handleGroupMessage({
       return { handled: true, command, status: validation.code };
     }
 
+    let settlement;
     try {
-      await db.recordPayment({
+      settlement = await db.recordCascadingPayment({
         memberJid: member.jid,
-        monthYear: month,
+        currentMonth: month,
+        monthlyFee: config.expectedAmount,
         amount: validation.receipt.valor,
         paymentDate: validation.receipt.data,
         recipient: validation.receipt.destinatario,
@@ -531,22 +529,49 @@ export async function handleGroupMessage({
       },
     });
 
-    await sendMessage(
-      remoteJid,
-      {
-        text: [
-          `✅ *Pagamento de ${monthLabel} confirmado!*`,
-          `💰 Valor: ${formatBRL(validation.receipt.valor)}`,
-          validation.receipt.data ? `📅 Data: ${validation.receipt.data}` : null,
-          `🧾 ID: \`${validation.receipt.id_transacao}\``,
-        ]
-          .filter(Boolean)
-          .join('\n'),
-      },
-      { quoted: msg },
-    );
+    let replyText;
+    if (settlement.settled_months.length > 0) {
+      const settledLines = settlement.settled_months.map(
+        (item) => `• ${formatMonthLabel(item.month_year)} (${formatBRL(item.amount)})`,
+      );
+      replyText = [
+        '✅ *Pagamento confirmado!*',
+        `💰 Valor recebido: ${formatBRL(settlement.amount_paid)}`,
+        settlement.credit_before > 0
+          ? `💳 Crédito anterior utilizado: ${formatBRL(settlement.credit_before)}`
+          : null,
+        validation.receipt.data ? `📅 Data: ${validation.receipt.data}` : null,
+        `🧾 ID: \`${settlement.transaction_id}\``,
+        '',
+        settlement.settled_months.length === 1 ? '📆 *Mês quitado:*' : '📆 *Meses quitados:*',
+        ...settledLines,
+        settlement.credit_balance > 0
+          ? `\n💳 *Saldo de crédito restante:* ${formatBRL(settlement.credit_balance)}`
+          : null,
+      ]
+        .filter((line) => line !== null)
+        .join('\n');
+    } else {
+      const nextLabel = formatMonthLabel(settlement.next_pending_month);
+      replyText = [
+        '💳 *Crédito registrado!*',
+        `💰 Valor recebido: ${formatBRL(settlement.amount_paid)}`,
+        settlement.credit_before > 0
+          ? `💳 Crédito anterior: ${formatBRL(settlement.credit_before)}`
+          : null,
+        validation.receipt.data ? `📅 Data: ${validation.receipt.data}` : null,
+        `🧾 ID: \`${settlement.transaction_id}\``,
+        '',
+        `⏳ Nenhum mês completo foi quitado ainda (cota mensal: ${formatBRL(config.expectedAmount)}).`,
+        `💰 *Saldo de crédito acumulado:* ${formatBRL(settlement.credit_balance)} (faltam ${formatBRL(settlement.amount_needed_for_next)} para quitar *${nextLabel}*).`,
+      ]
+        .filter((line) => line !== null)
+        .join('\n');
+    }
 
-    return { handled: true, command, status: 'RECORDED' };
+    await sendMessage(remoteJid, { text: replyText }, { quoted: msg });
+
+    return { handled: true, command, status: 'RECORDED', settlement };
   }
 
   if (command === '!resumo') {
@@ -593,11 +618,15 @@ export async function handleGroupMessage({
       const mentionJid = item.mention_jid || item.jid;
       const tag = `@${mentionJid.split('@')[0]}`;
       const displayName = item.name ? ` (${item.name})` : '';
+      const creditSuffix =
+        Number(item.credit_balance) > 0
+          ? ` | 💳 Crédito: ${formatBRL(item.credit_balance)}`
+          : '';
 
       if (item.paid) {
-        lines.push(`✅ ${tag}${displayName} — Pago (${formatBRL(item.payment.amount)})`);
+        lines.push(`✅ ${tag}${displayName} — Pago (${formatBRL(item.payment.amount)})${creditSuffix}`);
       } else {
-        lines.push(`⏳ ${tag}${displayName} — Pendente`);
+        lines.push(`⏳ ${tag}${displayName} — Pendente${creditSuffix}`);
       }
     }
 
