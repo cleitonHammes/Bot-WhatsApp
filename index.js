@@ -35,7 +35,7 @@ export function loadConfig(env = process.env) {
     pixKey: (env.PIX_KEY ?? '').trim(),
     expectedAmount: Number.isFinite(expectedAmount) ? expectedAmount : 0,
     recipientName: (env.RECIPIENT_NAME ?? '').trim(),
-    groupJid: (env.GROUP_JID ?? '').trim(),
+    groupJid: env.GROUP_JID?.trim() || '',
     adminJid: adminJidRaw ? normalizeJid(adminJidRaw) : '',
     geminiApiKey: (env.GEMINI_API_KEY ?? '').trim(),
     geminiModel: (env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
@@ -349,12 +349,13 @@ export async function handleGroupMessage({
     return { handled: false, reason: 'NOT_GROUP' };
   }
 
-  if (!config.groupJid) {
+  const allowedGroupJid = (config?.groupJid ?? process.env.GROUP_JID)?.trim() || '';
+  if (!allowedGroupJid) {
     logger.info(`[Setup] Mensagem recebida no grupo: ${remoteJid} (defina GROUP_JID no .env)`);
     return { handled: false, reason: 'GROUP_NOT_CONFIGURED' };
   }
 
-  if (remoteJid !== config.groupJid) {
+  if (remoteJid !== allowedGroupJid) {
     return { handled: false, reason: 'DIFFERENT_GROUP' };
   }
 
@@ -812,6 +813,8 @@ export function startHealthServer(
  */
 async function startBot() {
   const config = loadConfig();
+  config.groupJid = process.env.GROUP_JID?.trim() || '';
+  console.log('Grupo configurado:', process.env.GROUP_JID);
   let db = null;
   const healthServer = startHealthServer(config.port, console, {
     getDb: () => db,
