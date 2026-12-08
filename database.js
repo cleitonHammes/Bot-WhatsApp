@@ -75,14 +75,15 @@ export function formatBRL(amount) {
 }
 
 /**
- * Formata a chave Pix entre parênteses (ex: "(chave@exemplo.com)"), evitando parênteses duplicados.
+ * Retorna a chave Pix limpa, sem parênteses externos ou espaços extras.
  * @param {string} pixKey
  * @returns {string}
  */
 export function formatPixKey(pixKey) {
-  const trimmed = String(pixKey ?? '').trim();
-  if (!trimmed) return '';
-  return trimmed.startsWith('(') && trimmed.endsWith(')') ? trimmed : `(${trimmed})`;
+  return String(pixKey ?? '')
+    .trim()
+    .replace(/^\(+|\)+$/g, '')
+    .trim();
 }
 
 /**

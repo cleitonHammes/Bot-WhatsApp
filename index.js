@@ -397,21 +397,26 @@ export async function handleGroupMessage({
     }
 
     const remainingToPay = Math.max(0, Number(config.expectedAmount) - creditBalance);
+    const cleanPixKey = formatPixKey(config.pixKey);
     const reply = [
       `⏳ *Status de ${monthLabel}: PENDENTE*`,
       '',
       `💰 *Valor da cota:* ${formatBRL(config.expectedAmount)}`,
       creditBalance > 0 ? `💳 *Crédito acumulado:* ${formatBRL(creditBalance)}` : null,
       creditBalance > 0 ? `💵 *Valor restante para quitar:* ${formatBRL(remainingToPay)}` : null,
-      `🔑 *Chave Pix:* ${formatPixKey(config.pixKey)}`,
       `👤 *Favorecido:* ${config.recipientName}`,
       '',
       'Após transferir, envie a foto do comprovante aqui com a legenda *!pagar*.',
+      cleanPixKey ? '' : null,
+      cleanPixKey ? 'Chave Pix na mensagem abaixo — segure para copiar:' : null,
     ]
       .filter((line) => line !== null)
       .join('\n');
 
     await sendMessage(remoteJid, { text: reply }, { quoted: msg });
+    if (cleanPixKey) {
+      await sendMessage(remoteJid, { text: cleanPixKey });
+    }
     return { handled: true, command, status: 'PENDING' };
   }
 
@@ -438,11 +443,19 @@ export async function handleGroupMessage({
       return { handled: true, command, status: 'PAID', monthYear: parsed.monthYear };
     }
 
+    const cleanPixKey = formatPixKey(config.pixKey);
     await sendMessage(
       remoteJid,
-      { text: `❌ ${parsed.label}: Pendente. Chave Pix: ${formatPixKey(config.pixKey)}.` },
+      {
+        text: cleanPixKey
+          ? `❌ ${parsed.label}: Pendente.\nChave Pix na mensagem abaixo — segure para copiar:`
+          : `❌ ${parsed.label}: Pendente.`,
+      },
       { quoted: msg },
     );
+    if (cleanPixKey) {
+      await sendMessage(remoteJid, { text: cleanPixKey });
+    }
     return { handled: true, command, status: 'PENDING', monthYear: parsed.monthYear };
   }
 

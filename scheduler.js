@@ -77,6 +77,7 @@ export async function sendDueDayReminders({
   const mentions = pending.map((member) => member.mention_jid || member.jid);
   const mentionTags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(' ');
 
+  const cleanPixKey = formatPixKey(pixKey);
   const text = [
     `🔔 *Lembrete de vencimento — YouTube Família (${formatMonthLabel(month)})*`,
     '',
@@ -84,16 +85,25 @@ export async function sendDueDayReminders({
     mentionTags,
     '',
     `💰 *Valor da cota:* ${formatBRL(expectedAmount)}`,
-    `🔑 *Chave Pix:* ${formatPixKey(pixKey)}`,
     `👤 *Favorecido:* ${recipientName}`,
     '',
     'Envie a foto do comprovante aqui no grupo com a legenda *!pagar* para dar baixa automaticamente.',
-  ].join('\n');
+    cleanPixKey ? '' : null,
+    cleanPixKey ? 'Chave Pix na mensagem abaixo — segure para copiar:' : null,
+  ]
+    .filter((line) => line !== null)
+    .join('\n');
 
   await sock.sendMessage(groupJid, {
     text,
     mentions,
   });
+
+  if (cleanPixKey) {
+    await sock.sendMessage(groupJid, {
+      text: cleanPixKey,
+    });
+  }
 
   return {
     sent: true,

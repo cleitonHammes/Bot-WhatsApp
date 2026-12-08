@@ -218,9 +218,11 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
       now,
     });
     assert.equal(statusPending.status, 'PENDING');
-    assert.match(sent.at(-1).payload.text, /\(pix@teste\.com\)/);
+    assert.match(sent.at(-2).payload.text, /Chave Pix na mensagem abaixo — segure para copiar:/);
+    assert.doesNotMatch(sent.at(-2).payload.text, /pix@teste\.com/);
+    assert.equal(sent.at(-1).payload.text, 'pix@teste.com');
 
-    // !mes pendente também exibe chave Pix entre parênteses
+    // !mes pendente também dispara em 2 mensagens (aviso + chave Pix limpa)
     const mesPending = await handleGroupMessage({
       msg: {
         key: { remoteJid: groupJid, participant: memberJid, id: 'm2b' },
@@ -235,7 +237,9 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
       now,
     });
     assert.equal(mesPending.status, 'PENDING');
-    assert.match(sent.at(-1).payload.text, /\(pix@teste\.com\)/);
+    assert.match(sent.at(-2).payload.text, /Chave Pix na mensagem abaixo — segure para copiar:/);
+    assert.doesNotMatch(sent.at(-2).payload.text, /pix@teste\.com/);
+    assert.equal(sent.at(-1).payload.text, 'pix@teste.com');
 
     // !pagar válido
     const payRes = await handleGroupMessage({
@@ -311,8 +315,10 @@ test('handleGroupMessage e sendDueDayReminders: fluxo completo async com Turso',
     });
     assert.equal(reminderRes.sent, true);
     assert.deepEqual(reminderRes.mentions, [adminJid]);
-    assert.equal(reminderMessages.length, 1);
-    assert.match(reminderMessages[0].payload.text, /\(pix@teste\.com\)/);
+    assert.equal(reminderMessages.length, 2);
+    assert.match(reminderMessages[0].payload.text, /Chave Pix na mensagem abaixo — segure para copiar:/);
+    assert.doesNotMatch(reminderMessages[0].payload.text, /pix@teste\.com/);
+    assert.equal(reminderMessages[1].payload.text, 'pix@teste.com');
   } finally {
     db.close();
   }
