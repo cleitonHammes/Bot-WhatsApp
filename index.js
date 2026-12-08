@@ -331,6 +331,7 @@ export async function handleGroupMessage({
   validateReceipt = validatePixReceipt,
   syncGroupMembers = null,
   getExcludeJids = () => [],
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = new Date(),
   logger = console,
 }) {
@@ -501,23 +502,42 @@ export async function handleGroupMessage({
       return { handled: true, command, status: 'DOWNLOAD_ERROR' };
     }
 
+    const retryDelaysMs = [5000, 10000];
     let validation;
-    try {
-      validation = await validateReceipt({
-        imageBuffer,
-        mimeType: imageRef.mimeType,
-        expectedAmount: config.expectedAmount,
-        creditBalance: Number(member.credit_balance ?? 0),
-        recipientName: config.recipientName,
-        db,
-        apiKey: config.geminiApiKey,
-        model: config.geminiModel,
-      });
-    } catch (err) {
-      logger.error('[!pagar] Erro ao consultar Gemini:', err);
+    let lastGeminiError = null;
+
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+      try {
+        validation = await validateReceipt({
+          imageBuffer,
+          mimeType: imageRef.mimeType,
+          expectedAmount: config.expectedAmount,
+          creditBalance: Number(member.credit_balance ?? 0),
+          recipientName: config.recipientName,
+          db,
+          apiKey: config.geminiApiKey,
+          model: config.geminiModel,
+        });
+        lastGeminiError = null;
+        break;
+      } catch (error) {
+        lastGeminiError = error;
+        console.error('[!pagar] Erro detalhado:', error?.status, error?.message || error);
+
+        if (attempt < retryDelaysMs.length) {
+          const waitMs = retryDelaysMs[attempt];
+          logger.warn?.(
+            `[!pagar] Tentativa ${attempt + 1}/${retryDelaysMs.length + 1} falhou ao consultar Gemini. Aguardando ${waitMs / 1000}s...`,
+          );
+          await sleep(waitMs);
+        }
+      }
+    }
+
+    if (lastGeminiError) {
       await sendMessage(
         remoteJid,
-        { text: '❌ Ocorreu um erro ao analisar o comprovante com o Gemini. Tente novamente em instantes.' },
+        { text: '⚠️ Limite temporário da IA atingido. Aguarde 30 segundos e envie novamente.' },
         { quoted: msg },
       );
       return { handled: true, command, status: 'GEMINI_ERROR' };

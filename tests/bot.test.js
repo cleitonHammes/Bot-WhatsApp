@@ -543,3 +543,104 @@ test('pagamento parcial menor que a mensalidade acumula crédito e completa no p
   }
 });
 
+test('!pagar retry com backoff (5s e 10s) ao falhar chamada do Gemini', async () => {
+  const db = await createDatabase({ url: ':memory:' });
+  try {
+    const groupJid = '120363012345678901@g.us';
+    const memberJid = '5511999990011@s.whatsapp.net';
+    const config = loadConfig({
+      PIX_KEY: 'pix@teste.com',
+      EXPECTED_AMOUNT: '15.00',
+      RECIPIENT_NAME: 'Joao da Silva',
+      GROUP_JID: groupJid,
+      TURSO_URL: ':memory:',
+    });
+    const now = new Date('2026-12-08T15:00:00Z');
+    const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+
+    // Cenário 1: falha 2x e acerta na 3ª tentativa (2ª tentativa extra)
+    const delaysSuccess = [];
+    let calls = 0;
+    const sent1 = [];
+    const resSuccess = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'retry-ok' },
+        pushName: 'Julia',
+        message: { imageMessage: { caption: '!pagar', mimetype: 'image/jpeg' } },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage: async (jid, payload) => {
+        sent1.push({ jid, payload });
+        return { key: { id: `s-${sent1.length}` } };
+      },
+      downloadImage: async () => Buffer.from('img'),
+      validateReceipt: async () => {
+        calls += 1;
+        if (calls < 3) {
+          const err = new Error('Resource exhausted');
+          err.status = 429;
+          throw err;
+        }
+        return {
+          valid: true,
+          code: 'OK',
+          reason: null,
+          receipt: {
+            valor: 15,
+            data: '2026-12-08',
+            destinatario: 'Joao da Silva',
+            id_transacao: 'ERETRY001',
+          },
+        };
+      },
+      sleep: async (ms) => {
+        delaysSuccess.push(ms);
+      },
+      now,
+      logger: silentLogger,
+    });
+    assert.equal(resSuccess.status, 'RECORDED');
+    assert.equal(calls, 3);
+    assert.deepEqual(delaysSuccess, [5000, 10000]);
+
+    // Cenário 2: falha todas as 3 tentativas -> envia mensagem clara de limite temporário
+    const delaysFail = [];
+    let failCalls = 0;
+    const sent2 = [];
+    const resFail = await handleGroupMessage({
+      msg: {
+        key: { remoteJid: groupJid, participant: memberJid, id: 'retry-fail' },
+        pushName: 'Julia',
+        message: { imageMessage: { caption: '!pagar', mimetype: 'image/jpeg' } },
+      },
+      sock: { user: { id: '5511000000000@s.whatsapp.net' } },
+      db,
+      config,
+      sendMessage: async (jid, payload) => {
+        sent2.push({ jid, payload });
+        return { key: { id: `f-${sent2.length}` } };
+      },
+      downloadImage: async () => Buffer.from('img'),
+      validateReceipt: async () => {
+        failCalls += 1;
+        const err = new Error('Too Many Requests');
+        err.status = 429;
+        throw err;
+      },
+      sleep: async (ms) => {
+        delaysFail.push(ms);
+      },
+      now,
+      logger: silentLogger,
+    });
+    assert.equal(resFail.status, 'GEMINI_ERROR');
+    assert.equal(failCalls, 3);
+    assert.deepEqual(delaysFail, [5000, 10000]);
+    assert.match(sent2.at(-1).payload.text, /Limite temporário da IA atingido/i);
+  } finally {
+    db.close();
+  }
+});
+
